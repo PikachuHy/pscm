@@ -1,8 +1,9 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 
 SCM *expand_let(SCM *expr) {
-  auto l = cast<SCM_List>(expr);
+  auto l = as<SCM_List>(expr);
   assert(l->next);
   assert(l->next->next);
   SCM_List dummy_params = make_list_dummy();
@@ -119,16 +120,20 @@ SCM *expand_let(SCM *expr) {
       auto temp_bindings = &temp_bindings_dummy;
       auto temp_params = &temp_params_dummy;
       
-      auto argl_it = cast<SCM_List>(argl);
-      int temp_counter = 0;
+      auto argl_it = as<SCM_List>(argl);
       while (argl_it) {
         auto param = car(argl_it->data);
         auto arg_expr = cadr(argl_it->data);
-        
-        // Generate a temporary variable name using a simple counter
-        char temp_name[64];
-        snprintf(temp_name, sizeof(temp_name), "__temp_%d", temp_counter++);
-        SCM *temp_sym_scm = create_sym(temp_name, strlen(temp_name));
+
+        // A fresh symbol per temporary, not a counter.
+        //
+        // These names were "__temp_<n>" from a counter that restarted at zero on
+        // every call, and symbols are interned -- so the temporary of one expansion
+        // was the *same symbol* as the temporary of any other. A named let inside a
+        // recursive function therefore shared its temporary with every other
+        // expansion of it: a three-way tree walk returned 37 where the answer is
+        // 1093. gensym is the existing mechanism for a name that cannot collide.
+        SCM *temp_sym_scm = scm_c_gensym(nullptr);
         
         // Create binding: (temp-sym arg-expr)
         auto temp_binding = scm_list2(temp_sym_scm, arg_expr);
@@ -188,11 +193,11 @@ SCM *expand_let(SCM *expr) {
       }
     }
     assert(is_pair(func_args));
-    auto argl = cast<SCM_List>(func_args);
+    auto argl = as<SCM_List>(func_args);
     while (argl) {
       assert(argl->data);
       assert(is_pair(argl->data));
-      auto arg = cast<SCM_List>(argl->data);
+      auto arg = as<SCM_List>(argl->data);
       assert(arg->next);
       auto new_param = make_list(arg->data);
       params->next = new_param;
@@ -217,20 +222,17 @@ SCM *expand_let(SCM *expr) {
   }
   return ast;
 #if 0
-    SCM_Procedure *proc = (SCM_Procedure *)gc_alloc(GC_PROC, sizeof(SCM_Procedure));
+    SCM_Procedure *proc = gc_new<SCM_Procedure>(GC_PROC);
     proc->name = NULL;
     proc->args = dummy_params.next;
     proc->body = l->next->next;
     proc->env = env;
 
-    auto new_list = (SCM_List *)gc_alloc(GC_LIST, sizeof(SCM_List));
+    auto new_list = gc_new<SCM_List>(GC_LIST);
     new_list->data = wrap(proc);
     new_list->next = dummy_args.next;
     new_list->is_dotted = false;
-    auto new_l = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-    new_l->type = SCM::LIST;
-    new_l->value = new_list;
-    ast = new_l;
+    ast = wrap(new_list);
     if (debug_enabled) {
       SCM_DEBUG_EVAL("expand let ");
       printf("new expr: ");
@@ -244,7 +246,7 @@ SCM *expand_let(SCM *expr) {
 }
 
 SCM *expand_letstar(SCM *expr) {
-  auto l = cast<SCM_List>(expr);
+  auto l = as<SCM_List>(expr);
   assert(l->next);
   assert(l->next->next);
   SCM *ast = nullptr;
@@ -310,7 +312,7 @@ SCM *expand_letstar(SCM *expr) {
     */
     auto new_expr_arg1 = scm_list1(argl);
     auto new_letstar_arg = scm_list1(rest_argl);
-    auto new_letstar_arg_l = cast<SCM_List>(new_letstar_arg);
+    auto new_letstar_arg_l = as<SCM_List>(new_letstar_arg);
     new_letstar_arg_l->next = l->next->next;
     auto new_l = make_list(car(expr));
     new_l->next = new_letstar_arg_l;
@@ -353,7 +355,7 @@ expanded as
   (fib 10))
 */
 SCM *expand_letrec(SCM *expr) {
-  auto l = cast<SCM_List>(expr);
+  auto l = as<SCM_List>(expr);
   assert(l->next);
   assert(l->next->next);
   SCM_List dummy_params = make_list_dummy();
@@ -378,11 +380,11 @@ SCM *expand_letrec(SCM *expr) {
   }
   else {
     assert(is_pair(func_args));
-    auto argl = cast<SCM_List>(func_args);
+    auto argl = as<SCM_List>(func_args);
     while (argl) {
       assert(argl->data);
       assert(is_pair(argl->data));
-      auto arg = cast<SCM_List>(argl->data);
+      auto arg = as<SCM_List>(argl->data);
       assert(arg->next);
 
       // Save arg->data and arg->next->data to avoid issues with temporary objects

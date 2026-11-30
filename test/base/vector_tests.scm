@@ -33,7 +33,7 @@
 '#(a 1 #t "test")
 
 ;; Test vectors with symbols containing dots
-;; CHECK: #(... !.. #:+.)
+;; CHECK: #(... !.. :+.)
 '#(... !.. :+.)
 
 ;; Test vectors in quoted expressions

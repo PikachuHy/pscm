@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 #include <string.h>
 #include <stdint.h>
@@ -111,17 +112,17 @@ static SCM_Symbol *extract_symbol(SCM *arg) {
   
   // Check if it's a quote form: (quote symbol)
   if (is_pair(arg)) {
-    SCM_List *arg_list = cast<SCM_List>(arg);
+    SCM_List *arg_list = as<SCM_List>(arg);
     if (arg_list->data && is_sym(arg_list->data)) {
-      SCM_Symbol *quote_sym = cast<SCM_Symbol>(arg_list->data);
+      SCM_Symbol *quote_sym = as<SCM_Symbol>(arg_list->data);
       if (strcmp(quote_sym->data, "quote") == 0 && arg_list->next && arg_list->next->data) {
         if (is_sym(arg_list->next->data)) {
-          return cast<SCM_Symbol>(arg_list->next->data);
+          return as<SCM_Symbol>(arg_list->next->data);
         }
       }
     }
   } else if (is_sym(arg)) {
-    return cast<SCM_Symbol>(arg);
+    return as<SCM_Symbol>(arg);
   }
   
   return nullptr;
@@ -220,9 +221,9 @@ static void change_debug_option_setting(SCM_List *args) {
         // Extract value from possibly quoted form
         SCM *value = current->next->data;
         if (is_pair(value)) {
-          SCM_List *value_list = cast<SCM_List>(value);
+          SCM_List *value_list = as<SCM_List>(value);
           if (value_list->data && is_sym(value_list->data)) {
-            SCM_Symbol *quote_sym = cast<SCM_Symbol>(value_list->data);
+            SCM_Symbol *quote_sym = as<SCM_Symbol>(value_list->data);
             if (strcmp(quote_sym->data, "quote") == 0 && value_list->next && value_list->next->data) {
               value = value_list->next->data;
             }
@@ -263,7 +264,7 @@ SCM *scm_c_debug_options_interface(SCM_List *args) {
   if (is_pair(args->data)) {
     // It's a list: apply option setting
     SCM_List *old_setting = get_debug_option_setting();
-    change_debug_option_setting(cast<SCM_List>(args->data));
+    change_debug_option_setting(as<SCM_List>(args->data));
     // Return new setting (not old setting, to match Guile behavior)
     SCM_List *new_setting = get_debug_option_setting();
     return new_setting ? wrap(new_setting) : scm_nil();
@@ -279,6 +280,8 @@ SCM *scm_c_debug_options_interface(SCM_List *args) {
 void init_debug_options() {
   // Register Scheme functions
   scm_define_vararg_function("debug-options-interface", scm_c_debug_options_interface);
+  // Guile 1.8 exposes the same function under this name, which ice-9/debug.scm calls.
+  scm_define_vararg_function("debug-options", scm_c_debug_options_interface);
   
   // Define debug-set!, debug-enable, and debug-disable as macros (like Guile 1.8)
   // debug-set! expands to: (debug-options-interface (append (debug-options-interface) (list 'opt val)))

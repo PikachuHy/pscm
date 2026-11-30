@@ -85,16 +85,25 @@ SCM *eval_with_func(SCM_Function *func, SCM_List *l) {
     // Special handling for apply, map, and map-in-order: they need access to environment
     // But we can't access env here, so these should be handled in eval.cc
     // If they reach here, it's an error
+    // Compare interned symbol pointers, not spellings.
+    //
+    // Every call of a vararg builtin arrives here, and "=" is one of them: a
+    // loop testing (= i 0) ran three strcmp's per iteration against literals.
+    // Sampling put strcmp at 252 of ~2800 samples on such a loop, under
+    // eval_with_func. Symbols are interned, so the pointer identifies the name.
     if (func->name) {
-      if (strcmp(func->name->data, "apply") == 0) {
+      static SCM_Symbol *const sym_apply = make_sym("apply");
+      static SCM_Symbol *const sym_map = make_sym("map");
+      static SCM_Symbol *const sym_map_in_order = make_sym("map-in-order");
+      if (func->name == sym_apply) {
         eval_error("apply: internal error - should be handled as special form");
         return nullptr;
       }
-      if (strcmp(func->name->data, "map") == 0) {
+      if (func->name == sym_map) {
         eval_error("map: internal error - should be handled as special form");
         return nullptr;
       }
-      if (strcmp(func->name->data, "map-in-order") == 0) {
+      if (func->name == sym_map_in_order) {
         eval_error("map-in-order: internal error - should be handled as special form");
         return nullptr;
       }

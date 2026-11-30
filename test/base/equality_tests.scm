@@ -29,8 +29,9 @@
 ;; CHECK: #f
 (eq? a b)  ; Pointer equality - different objects
 
-;; Test eq? with strings (should compare by content)
-;; CHECK: #t
+;; Test eq? with strings. Guile returns #f for two equal-looking literals: strings are
+;; not interned in Guile 1.8, and eq? is identity. This used to be pinned as #t here.
+;; CHECK: #f
 (eq? "hello" "hello")
 ;; CHECK: #f
 (eq? "hello" "world")

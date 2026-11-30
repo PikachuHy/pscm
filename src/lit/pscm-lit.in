@@ -21,8 +21,23 @@ builtin_parameters = { 'build_mode' : '@BUILD_MODE@' }
 builtin_parameters['config_map'] = config_map
 
 pscm_source_root = path(r'@PSCM_SOURCE_DIR@')
+# src/lit provides the vendored `pscm.lit` helper package. The `lit` driver
+# itself is an external Python dependency (pip install lit), so make sure the
+# interpreter's own site-packages stay on sys.path — prepending alone is fine,
+# but we must forward PYTHONPATH so both are reachable.
+for _p in reversed([p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]):
+    sys.path.insert(0, _p)
 sys.path.insert(0, os.path.join(pscm_source_root, 'src', 'lit'))
 if __name__ == '__main__':
-    from lit.main import main
+    try:
+        from lit.main import main
+    except ModuleNotFoundError:
+        sys.stderr.write(
+            "error: the Python 'lit' package is required to run the pscm "
+            "regression suites.\n"
+            "       install it with: pip install lit\n"
+            "       or configure with -DPSCM_EXTERNAL_LIT=/path/to/lit\n"
+            "       (or -DPython3_EXECUTABLE=/path/to/python-that-has-lit)\n")
+        sys.exit(2)
     sys.argv[0] = re.sub(r'(-script\.pyw|\.exe)?$', '', sys.argv[0])
     sys.exit(main(builtin_parameters))

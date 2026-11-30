@@ -12,17 +12,30 @@ SCM *eval(SCM *ast) {
     printf("\n");                                                                                                      \
   }
 
-void my_eval(SCM *ast) {
+// Returns false if the expression failed to evaluate (uncaught Scheme
+// error). Callers running in --test mode use this to propagate a non-zero
+// exit status so that a failing script cannot masquerade as a passing test.
+bool my_eval(SCM *ast) {
   SCM_PRINT_AST(ast);
   auto val = eval(ast);
   SCM_DEBUG_EVAL(" --> ");
   SCM_PRINT_AST(val);
+  if (!val) {
+    // pscm_eval() wraps evaluation in a catch-all handler; an uncaught
+    // Scheme error yields a null result and leaves the message here.
+    const char *msg = pscm_get_last_error_message();
+    fflush(stdout);
+    fprintf(stderr, "ERROR: %s\n", msg ? msg : "evaluation failed");
+    fflush(stderr);
+    return false;
+  }
   if (!is_none(val)) {
     // In test mode, use write format (with quotes for strings)
     // This matches the expected output format in tests
     print_ast(val, true);  // true = write mode (with quotes for strings)
     printf("\n");
   }
+  return true;
 }
 
 void show_usage() {
@@ -50,7 +63,9 @@ int do_eval(const char *filename) {
   }
   while (l) {
     auto expr = l->data;
-    my_eval(expr);
+    if (!my_eval(expr)) {
+      return 1;
+    }
     l = l->next;
   }
   return 0;

@@ -1,13 +1,87 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 
 // Wrapper function for map as a builtin function
 // This function is called when map is used as a value (not as a special form)
+// map called as a value: arguments already evaluated.
+//
+// This was a placeholder raising "should be handled as special form", which is why
+// the compiler refused to compile any procedure containing (map ...); those ran
+// interpreted. eval_map wraps each element in (quote x) so the evaluator does not
+// re-evaluate it -- with evaluated arguments that dance is unnecessary.
+//
+// The argument nodes are gc_alloc'd like every other list, so a continuation
+// captured inside the mapped procedure keeps them alive when it re-enters this
+// frame. Building them with new (as the first attempt did) aborted the call/cc
+// generator test.
 SCM *scm_c_map(SCM_List *args) {
-  // This function should never be called directly
-  // It's registered as a placeholder, and eval.cc will handle it specially
-  eval_error("map: internal error - should be handled as special form");
-  return nullptr;
+  if (!args || !args->next) {
+    eval_error("map: requires at least 2 arguments (procedure and list)");
+    return nullptr;
+  }
+  SCM *proc = args->data;
+  if (!is_proc(proc) && !is_func(proc)) {
+    eval_error("map: first argument must be a procedure");
+    return nullptr;
+  }
+  int num_lists = 0;
+  for (SCM_List *t = args->next; t; t = t->next) {
+    num_lists++;
+  }
+  SCM_List **lists = new SCM_List *[num_lists];
+  int i = 0;
+  for (SCM_List *t = args->next; t; t = t->next, i++) {
+    SCM *v = t->data;
+    if (!is_pair(v) && !is_nil(v)) {
+      delete[] lists;
+      eval_error("map: list arguments must be lists");
+      return nullptr;
+    }
+    lists[i] = is_nil(v) ? nullptr : as<SCM_List>(v);
+  }
+
+  SCM_List dummy = make_list_dummy();
+  SCM_List *tail = &dummy;
+  for (;;) {
+    for (int k = 0; k < num_lists; k++) {
+      if (!lists[k]) {
+        delete[] lists;
+        return dummy.next ? wrap(dummy.next) : scm_nil();
+      }
+    }
+    SCM_List call_args;
+    call_args.data = lists[0]->data;
+    SCM_List *prev = &call_args;
+    for (int k = 1; k < num_lists; k++) {
+      SCM_List *node = make_list(lists[k]->data);
+      prev->next = node;
+      prev = node;
+    }
+    prev->next = nullptr;
+    call_args.is_dotted = false;
+    for (int k = 0; k < num_lists; k++) {
+      lists[k] = lists[k]->next;
+    }
+    SCM *result;
+    if (is_func(proc)) {
+      SCM_List call;
+      call.data = proc;
+      call.next = &call_args;
+      call.is_dotted = false;
+      result = eval_with_func(as<SCM_Function>(proc), &call);
+    } else {
+      SCM_Procedure *p = as<SCM_Procedure>(proc);
+      result = apply_procedure_with_values(p->env, p, &call_args);
+    }
+    if (!result) {
+      delete[] lists;
+      return nullptr;
+    }
+    SCM_List *node = make_list(result);
+    tail->next = node;
+    tail = node;
+  }
 }
 
 // map-in-order: Like map, but guarantees order (in pscm, map already preserves order)
@@ -63,7 +137,7 @@ SCM *eval_map(SCM_Environment *env, SCM_List *l) {
     if (!is_pair(list_arg) && !is_nil(list_arg)) {
       eval_error("map: list arguments must be lists");
     }
-    list_ptrs[i] = is_nil(list_arg) ? nullptr : cast<SCM_List>(list_arg);
+    list_ptrs[i] = is_nil(list_arg) ? nullptr : as<SCM_List>(list_arg);
     temp = temp->next;
   }
   
@@ -98,10 +172,10 @@ SCM *eval_map(SCM_Environment *env, SCM_List *l) {
     // Apply proc to collected arguments
     SCM *result;
     if (is_proc(proc)) {
-      SCM_Procedure *proc_obj = cast<SCM_Procedure>(proc);
+      SCM_Procedure *proc_obj = as<SCM_Procedure>(proc);
       result = apply_procedure(env, proc_obj, args_dummy.next);
     } else if (is_func(proc)) {
-      SCM_Function *func_obj = cast<SCM_Function>(proc);
+      SCM_Function *func_obj = as<SCM_Function>(proc);
       SCM_List *evaled_args = eval_list_with_env(env, args_dummy.next);
       SCM_List func_call;
       func_call.data = proc;
@@ -134,7 +208,10 @@ SCM *eval_map(SCM_Environment *env, SCM_List *l) {
   return scm_nil();
 }
 
+SCM *scm_c_for_each(SCM_List *args);
+
 void init_map() {
   scm_define_vararg_function("map", scm_c_map);
+  scm_define_vararg_function("for-each", scm_c_for_each);
   scm_define_vararg_function("map-in-order", scm_c_map_in_order);
 }

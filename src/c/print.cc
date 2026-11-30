@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "smob.h"
 #include "error.h"
 
@@ -27,6 +28,26 @@ static void init_print_state(scm_print_state *pstate, bool write_mode) {
   pstate->highlight_objects = nullptr;
 }
 
+// Format a double the way Guile 1.8 prints one: %.15g, with the exponent written
+// without a sign for positive powers and without leading zeros.
+static void format_guile_double(double val) {
+  char buf[64];
+  snprintf(buf, sizeof buf, "%.15g", val);
+  char *e = strchr(buf, 'e');
+  if (!e) {
+    // No exponent: make sure the value still reads as a float.
+    printf("%s%s", buf, strchr(buf, '.') ? "" : ".0");
+    return;
+  }
+  *e = '\0';
+  char *exp_part = e + 1;
+  bool neg = (*exp_part == '-');
+  if (*exp_part == '-' || *exp_part == '+') exp_part++;
+  while (*exp_part == '0' && exp_part[1] != '\0') exp_part++;
+  bool has_point = strchr(buf, '.') != nullptr;
+  printf("%s%s%s%s", buf, has_point ? "" : ".0", neg ? "e-" : "e", exp_part);
+}
+
 // Forward declarations
 static void _print_list(SCM_List *l, bool nested, bool write_mode, const PrintContext &ctx);
 static void _print_ast_with_context(SCM *ast, bool write_mode, const PrintContext &ctx);
@@ -51,7 +72,7 @@ static void _print_ast_with_context(SCM *ast, bool write_mode, const PrintContex
   }
   
   if (is_proc(ast)) {
-    auto proc = cast<SCM_Procedure>(ast);
+    auto proc = as<SCM_Procedure>(ast);
     printf("#<");
     if (proc->name) {
       printf("procedure %s ", proc->name->data);
@@ -63,13 +84,13 @@ static void _print_ast_with_context(SCM *ast, bool write_mode, const PrintContex
     return;
   }
   if (is_func(ast)) {
-    auto func = cast<SCM_Function>(ast);
+    auto func = as<SCM_Function>(ast);
     assert(func->name);
     printf("#<%s %s>", func->generic ? "primitive-generic" : "builtin-func", func->name->data);
     return;
   }
   if (is_cont(ast)) {
-    auto cont = cast<SCM_Continuation>(ast);
+    auto cont = as<SCM_Continuation>(ast);
     printf("#<continuation@%p>", cont);
     return;
   }
@@ -80,20 +101,29 @@ static void _print_ast_with_context(SCM *ast, bool write_mode, const PrintContex
   }
   if (is_float(ast)) {
     double val = ptr_to_double(ast->value);
-    // Always show at least one decimal place for floats to preserve the float representation
-    // Match Guile's precision: use %.14g for better precision (14 significant digits)
+    // Printed the way Guile prints it: 15 significant digits, and an exponent without
+    // the C library's "+" or leading zeros.
+    //
+    // This was %.14g, on a comment claiming that matched Guile -- it does not.
+    // 3.141592653589793 came out as 3.1415926535898 and 1.7976931348623157e308 as
+    // 1.7976931348623e+308, so a round trip through the reader lost the low digit and
+    // any program comparing printed output against Guile's disagreed.
+    if (val != val || val * 2 == val) {
+      // nan and inf, and zero, which must keep its decimal point: the int64 cast
+      // below turns 0.0 and -0.0 into 0 and loses the sign.
+      format_guile_double(val);
+      return;
+    }
     if (val == (double)(int64_t)val) {
       // Integer value stored as float: print with .0 to show it's a float
       printf("%.1f", val);
     } else {
-      // Use %.14g to match Guile's precision (14 significant digits)
-      // This will show enough precision for sqrt(2) = 1.4142135623731
-      printf("%.14g", val);
+      format_guile_double(val);
     }
     return;
   }
   if (is_ratio(ast)) {
-    SCM_Rational *rat = cast<SCM_Rational>(ast);
+    SCM_Rational *rat = as<SCM_Rational>(ast);
     printf("%lld/%lld", rat->numerator, rat->denominator);
     return;
   }
@@ -120,17 +150,50 @@ static void _print_ast_with_context(SCM *ast, bool write_mode, const PrintContex
     return;
   }
   if (is_sym(ast)) {
-    auto sym = cast<SCM_Symbol>(ast);
-    // Keywords (symbols starting with ':') should be printed as #:keyword-name
-    if (sym->data && sym->data[0] == ':') {
-      printf("#%s", sym->data);
-    } else {
-      printf("%s", sym->data);
+    auto sym = as<SCM_Symbol>(ast);
+    const char *name = sym->data ? sym->data : "";
+    // A keyword's reserved form is " #:name"; write it back as `#:name`.
+    if (name[0] == ' ' && name[1] == '#' && name[2] == ':') {
+      printf("%s", name + 1);
+      return;
     }
+    // Ordinary symbols keep their name, including a leading colon. Guile 1.8 treats
+    // `:foo` as a plain symbol and prints it back as `:foo`; printing it as `#:foo`
+    // made it look like a keyword, which in Guile is a different object entirely.
+    // Keywords are written `#:foo` by the reader into the reserved " #:name" form and
+    // printed below.
+    // A symbol whose name would not read back as one symbol goes in Guile's
+    // #{...}# escape.
+    //
+    // (write (string->symbol "a b")) printed `a b`, which reads back as *two*
+    // symbols -- the name did not survive a round trip, and read/write is the only
+    // way a program has to persist them.
+    if (write_mode) {
+      bool needs_escape = name[0] == '\0';
+      for (const char *c = name; *c && !needs_escape; c++) {
+        if (*c == ' ' || *c == '\t' || *c == '\n' || *c == '(' || *c == ')'
+            || *c == '"' || *c == ';' || *c == '\'' || *c == '|') {
+          needs_escape = true;
+        }
+      }
+      if (needs_escape) {
+        printf("#{");
+        for (const char *c = name; *c; c++) {
+          if (*c == ' ' || *c == '\t' || *c == '\n' || *c == '(' || *c == ')'
+              || *c == '"' || *c == ';' || *c == '\'' || *c == '|') {
+            printf("\\");
+          }
+          putchar(*c);
+        }
+        printf("}#");
+        return;
+      }
+    }
+    printf("%s", name);
     return;
   }
   if (is_str(ast)) {
-    auto str = cast<SCM_String>(ast);
+    auto str = as<SCM_String>(ast);
     if (write_mode) {
       // Write format: with quotes and escaped special characters
       printf("\"");
@@ -160,7 +223,7 @@ static void _print_ast_with_context(SCM *ast, bool write_mode, const PrintContex
     return;
   }
   if (is_port(ast)) {
-    auto port = cast<SCM_Port>(ast);
+    auto port = as<SCM_Port>(ast);
     printf("#<");
     if (port->is_input) {
       printf("input");
@@ -176,18 +239,23 @@ static void _print_ast_with_context(SCM *ast, bool write_mode, const PrintContex
     return;
   }
   if (is_pair(ast)) {
-    auto l = cast<SCM_List>(ast);
+    auto l = as<SCM_List>(ast);
     if (!l) {
       type_error(ast, "pair");
       return;
     }
-    // For pairs, always use write mode (with quotes) to match test expectations
-    // This ensures pair elements like ("Oregon" . "Salem") are printed correctly
-    _print_list(l, false, true, ctx);
+    // Propagate the caller's mode to the elements.
+    //
+    // This always used write mode for pairs, so (display (list #\a)) printed
+    // (#\a) where Guile prints (a): display must print a character inside a list
+    // the same way it prints one on its own. The note that write mode was chosen
+    // to match test expectations suggests some test relies on the old behaviour,
+    // so the full suite is the check on this change.
+    _print_list(l, false, write_mode, ctx);
     return;
   }
   if (is_vector(ast)) {
-    auto vec = cast<SCM_Vector>(ast);
+    auto vec = as<SCM_Vector>(ast);
     printf("#(");
     for (size_t i = 0; i < vec->length; i++) {
       if (i > 0) {
@@ -208,7 +276,7 @@ static void _print_ast_with_context(SCM *ast, bool write_mode, const PrintContex
     return;
   }
   if (is_smob(ast)) {
-    SCM_Smob *s = cast<SCM_Smob>(ast);
+    SCM_Smob *s = as<SCM_Smob>(ast);
     SCM_SmobDescriptor *desc = scm_get_smob_descriptor(s->tag);
     
     // Create and initialize a print state for this print operation
@@ -231,7 +299,7 @@ static void _print_ast_with_context(SCM *ast, bool write_mode, const PrintContex
     return;
   }
   if (is_macro(ast)) {
-    auto macro = cast<SCM_Macro>(ast);
+    auto macro = as<SCM_Macro>(ast);
     printf("#<macro!");
     if (macro->name) {
       printf(" %s", macro->name->data);
@@ -240,12 +308,12 @@ static void _print_ast_with_context(SCM *ast, bool write_mode, const PrintContex
     return;
   }
   if (is_hash_table(ast)) {
-    auto hash_table = cast<SCM_HashTable>(ast);
+    auto hash_table = as<SCM_HashTable>(ast);
     printf("#<hash-table %zu/%zu>", hash_table->size, hash_table->capacity);
     return;
   }
   if (is_promise(ast)) {
-    auto promise = cast<SCM_Promise>(ast);
+    auto promise = as<SCM_Promise>(ast);
     printf("#<promise");
     if (promise->is_forced) {
       printf(" forced");
@@ -256,7 +324,7 @@ static void _print_ast_with_context(SCM *ast, bool write_mode, const PrintContex
     return;
   }
   if (is_module(ast)) {
-    auto module = cast<SCM_Module>(ast);
+    auto module = as<SCM_Module>(ast);
     printf("#<");
     // Print module kind (default to "module")
     if (module->kind) {
@@ -275,7 +343,7 @@ static void _print_ast_with_context(SCM *ast, bool write_mode, const PrintContex
     return;
   }
   if (is_variable(ast)) {
-    auto var = cast<SCM_Variable>(ast);
+    auto var = as<SCM_Variable>(ast);
     printf("#<variable %p", (void *)var);
     if (var->value) {
       printf(" value: ");
@@ -323,7 +391,7 @@ static bool _list_starts_with(SCM_List *l, const char *sym_name) {
   if (!l || !l->data || !is_sym(l->data)) {
     return false;
   }
-  SCM_Symbol *sym = cast<SCM_Symbol>(l->data);
+  SCM_Symbol *sym = as<SCM_Symbol>(l->data);
   return strcmp(sym->data, sym_name) == 0;
 }
 
@@ -413,7 +481,7 @@ static void _print_list(SCM_List *l, bool nested, bool write_mode, const PrintCo
     SCM *cdr_val = last->data;
     if (is_pair(cdr_val)) {
       // cdr is a list - check if it's a proper list
-      SCM_List *cdr_list = cast<SCM_List>(cdr_val);
+      SCM_List *cdr_list = as<SCM_List>(cdr_val);
       bool cdr_is_proper = !_is_dotted_pair(cdr_list);
       
       if (cdr_is_proper) {
@@ -428,7 +496,7 @@ static void _print_list(SCM_List *l, bool nested, bool write_mode, const PrintCo
           }
           first = false;
           if (is_pair(current->data)) {
-            _print_list(cast<SCM_List>(current->data), true, write_mode, new_ctx);
+            _print_list(as<SCM_List>(current->data), true, write_mode, new_ctx);
           } else {
             _print_ast_with_context(current->data, write_mode, new_ctx);
           }
@@ -442,7 +510,7 @@ static void _print_list(SCM_List *l, bool nested, bool write_mode, const PrintCo
           }
           first = false;
           if (is_pair(cdr_current->data)) {
-            _print_list(cast<SCM_List>(cdr_current->data), true, write_mode, new_ctx);
+            _print_list(as<SCM_List>(cdr_current->data), true, write_mode, new_ctx);
           } else {
             _print_ast_with_context(cdr_current->data, write_mode, new_ctx);
           }
@@ -471,7 +539,7 @@ static void _print_list(SCM_List *l, bool nested, bool write_mode, const PrintCo
       
       // Print element
       if (is_pair(current->data)) {
-        _print_list(cast<SCM_List>(current->data), true, write_mode, new_ctx);
+        _print_list(as<SCM_List>(current->data), true, write_mode, new_ctx);
       } else {
         _print_ast_with_context(current->data, write_mode, new_ctx);
       }
@@ -490,7 +558,7 @@ static void _print_list(SCM_List *l, bool nested, bool write_mode, const PrintCo
       
       // Print element
       if (is_pair(current->data)) {
-        _print_list(cast<SCM_List>(current->data), true, write_mode, new_ctx);
+        _print_list(as<SCM_List>(current->data), true, write_mode, new_ctx);
       } else {
         _print_ast_with_context(current->data, write_mode, new_ctx);
       }

@@ -184,6 +184,31 @@ inline SCM_Procedure *make_proc(SCM_Symbol *name, SCM_List *args, SCM_List *body
   proc->args = args;
   proc->body = body;
   proc->env = env;
+
+  // Analyse the parameter list once. A dotted final parameter is the rest
+  // argument (see the reader's is_dotted flag); everything before it is fixed.
+  proc->n_req_args = 0;
+  proc->has_rest_param = false;
+  proc->rest_param = nullptr;
+  if (args) {
+    SCM_List *last = args;
+    int total = 1;
+    while (last->next) {
+      last = last->next;
+      total++;
+    }
+    if (last->is_dotted) {
+      // The dotted node itself is the rest parameter; the fixed parameters are
+      // the preceding nodes.
+      proc->has_rest_param = true;
+      proc->n_req_args = (short)(total - 1);
+      if (last->data && is_sym(last->data)) {
+        proc->rest_param = (SCM_Symbol *)last->data->value;
+      }
+    } else {
+      proc->n_req_args = (short)total;
+    }
+  }
   return proc;
 }
 
@@ -194,6 +219,7 @@ inline SCM_Continuation *make_cont(size_t stack_len, void *stack_data, long *src
   cont->wind_chain = nullptr;
   cont->saved_module = nullptr;
   cont->stack_src = src_addr;
+  cont->saved_env = nullptr;
   return cont;
 }
 
@@ -394,6 +420,54 @@ inline SCM *wrap(SCM_Symbol *sym) {
   auto data = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
   data->type = SCM::SYM;
   data->value = sym;
+  data->source_loc = nullptr;
+  return data;
+}
+
+// Boxes for the remaining payload types. These existed only as hand-written
+// three-line sequences at each call site, which is what made wrapping look
+// heavier than it is. source_loc needs no assignment: gc_alloc zero-fills the
+// payload, which was why every site spelled `->source_loc = nullptr` out.
+inline SCM *wrap(SCM_String *s) {
+  if (!s) {
+    return scm_nil();
+  }
+  auto data = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
+  data->type = SCM::STR;
+  data->value = s;
+  data->source_loc = nullptr;
+  return data;
+}
+
+inline SCM *wrap(SCM_Port *p) {
+  if (!p) {
+    return scm_nil();
+  }
+  auto data = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
+  data->type = SCM::PORT;
+  data->value = p;
+  data->source_loc = nullptr;
+  return data;
+}
+
+inline SCM *wrap(SCM_Rational *r) {
+  if (!r) {
+    return scm_nil();
+  }
+  auto data = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
+  data->type = SCM::RATIO;
+  data->value = r;
+  data->source_loc = nullptr;
+  return data;
+}
+
+inline SCM *wrap(SCM_Promise *pr) {
+  if (!pr) {
+    return scm_nil();
+  }
+  auto data = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
+  data->type = SCM::PROMISE;
+  data->value = pr;
   data->source_loc = nullptr;
   return data;
 }
@@ -738,7 +812,7 @@ void repl();
 /*
  * Functions in continuation.cc
  */
-SCM *scm_make_continuation(int *first);
+SCM *scm_make_continuation(int *first, SCM_Environment *captured_env);
 void scm_dynthrow(SCM *cont, SCM *args);
 
 /*
@@ -798,7 +872,7 @@ SCM *scm_c_is_pair(SCM *arg);
  * Functions in symbol.cc
  */
 SCM_Symbol *make_sym(const char *data);
-SCM *scm_c_gensym();
+SCM *scm_c_gensym(SCM_List *args);
 SCM *scm_symbol_to_string(SCM *sym);  // C API: convert symbol to string
 SCM *scm_from_locale_symbol(const char *sym);  // C API: create symbol from C string
 SCM *scm_from_locale_symboln(const char *sym, size_t len);  // C API: create symbol from C string with length
@@ -830,7 +904,7 @@ SCM *scm_c_set_cdr(SCM *pair, SCM *value);
  */
 #define SCM_FILENAME_LINENO()                                                                                          \
   print_basename(__BASE_FILE__);                                                                                       \
-  printf(":%d ", __LINE__);
+  fprintf(stderr, ":%d ", __LINE__);
 
 #define SCM_INIT_CONT(cont, base)                                                                                      \
   {                                                                                                                    \
@@ -871,13 +945,23 @@ SCM *scm_c_set_cdr(SCM *pair, SCM *value);
 #define SCM_LOG_LEVEL_DEBUG 2
 #define SCM_LOG_LEVEL_INFO 3
 #define SCM_LOG_LEVEL_ERROR 4
+// Diagnostics go to stderr, not stdout.
+//
+// These were printf calls, so a diagnostic landed in the middle of the program's own output: a
+// guarded (eval '(let-syntax ...)) that the program catches still printed
+//
+//     direct: [symtbl] ... find let-syntax, not found ...
+//
+// on stdout, between the program's own writes. Anything a program prints belongs on stdout;
+// anything the implementation says about itself belongs on stderr, where a caller can ignore it
+// and a test harness does not see it.
 #define SCM_LOGGING(level, category, fmt, ...)                                                                         \
   {                                                                                                                    \
     if (debug_enabled || level >= SCM_LOG_LEVEL_ERROR) {                                                               \
-      printf(category);                                                                                                \
-      printf(" ");                                                                                                     \
+      fflush(stdout);                                                                                                  \
+      fprintf(stderr, "%s ", category);                                                                                \
       SCM_FILENAME_LINENO();                                                                                           \
-      printf(fmt, ##__VA_ARGS__);                                                                                      \
+      fprintf(stderr, fmt, ##__VA_ARGS__);                                                                             \
     }                                                                                                                  \
   }                                                                                                                    \
   while (0)                                                                                                            \
@@ -954,6 +1038,7 @@ SCM *scm_eval_expression_list(SCM_List *expr_list);  // Evaluate a list of expre
 // Throw operations (compatible with Guile 1.8 API)
 // Note: scm_handle_by_message_noexit and scm_ithrow are declared in throw.h
 void init_exit();
+void init_getenv();
 void init_load();
 void init_delay();
 void init_eval();
@@ -1025,18 +1110,25 @@ void scm_module_export(SCM_Module *module, SCM_Symbol *sym);
 
 // Module helper functions (for internal use, but may be used by other modules)
 SCM *module_obarray_lookup(SCM_Module *module, SCM_Symbol *sym);
+// Bind a value in a module, keeping its public interface in step.
+//
+// A module's public interface holds copies of its exported bindings, so a
+// write that only touches module->obarray leaves the interface pointing at the
+// stale value. That is observable: (define-module (m)) (define x 0)
+// (export x) (set! x 1) then (module-ref m 'x) still reported 0 while the
+// interface reported 1. Every module write must go through here.
+void module_bind(SCM_Module *module, SCM_Symbol *sym, SCM *val);
 SCM *module_search_variable(SCM_Module *module, SCM_Symbol *sym);
 SCM_Module *module_find_variable_module(SCM_Module *module, SCM_Symbol *sym);
 
 template <typename F>
 SCM_Function *_create_func(const char *name, F func_ptr) {
   auto func = (SCM_Function *)gc_alloc(GC_FUNC, sizeof(SCM_Function));
-  auto func_name = (SCM_Symbol *)gc_alloc(GC_SYMBOL, sizeof(SCM_Symbol));
-  func_name->len = strlen(name);
-  func_name->data = new char[func_name->len + 1];
-  memcpy(func_name->data, name, func_name->len);
-  func_name->data[func_name->len] = '\0'; // Ensure null termination
-  func->name = func_name;
+  // Go through make_sym() so the name is interned. Building a symbol here by
+  // hand produced a distinct object from every other "display" in the system,
+  // which broke environment lookup once bindings started comparing by symbol
+  // identity rather than by spelling.
+  func->name = make_sym(name);
   func->func_ptr = (void *)func_ptr;
   return func;
 }

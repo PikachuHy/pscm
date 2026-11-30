@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 
 // Current module (using simple global variable, can be changed to fluid in the future)
@@ -14,15 +15,12 @@ static SCM_HashTable *g_module_registry = nullptr;
 
 // Create a module
 SCM *scm_make_module(SCM_List *name, int obarray_size) {
-  auto module = (SCM_Module *)gc_alloc(GC_MODULE, sizeof(SCM_Module));
+  auto module = gc_new<SCM_Module>(GC_MODULE);
   
   // Create obarray (hash table)
-  SCM *size_scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  size_scm->type = SCM::NUM;
-  size_scm->value = (void *)(int64_t)obarray_size;
-  size_scm->source_loc = nullptr;
+  SCM *size_scm = make_int((int64_t)obarray_size);
   SCM *obarray_scm = scm_c_make_hash_table(size_scm);
-  module->obarray = cast<SCM_HashTable>(obarray_scm);
+  module->obarray = as<SCM_HashTable>(obarray_scm);
   
   // Initialize other fields
   module->uses = nullptr;
@@ -74,7 +72,7 @@ SCM *module_obarray_lookup(SCM_Module *module, SCM_Symbol *sym) {
   if (handle && handle != scm_bool_false() && is_pair(handle)) {
     // Handle exists (it's a pair, not #f)
     // handle is the entry pair (key . value) wrapped
-    auto pair = cast<SCM_List>(handle);
+    auto pair = as<SCM_List>(handle);
     // pair->data is the key, pair->next->data is the value
     if (pair->next) {
       return pair->next->data;  // Return value (can be #f)
@@ -90,6 +88,8 @@ SCM *module_obarray_lookup(SCM_Module *module, SCM_Symbol *sym) {
 // Helper function to search variable in module (obarray, uses list, root module, binder, and autoload)
 // Returns the value if found (can be #f), or nullptr if not found
 // This allows us to distinguish between "not found" and "value is #f"
+static SCM_Module *scm_ensure_public_interface(SCM_Module *module);
+
 SCM *module_search_variable(SCM_Module *module, SCM_Symbol *sym) {
   // 1. Check module obarray
   SCM *var = module_obarray_lookup(module, sym);
@@ -97,12 +97,24 @@ SCM *module_search_variable(SCM_Module *module, SCM_Symbol *sym) {
     return var;  // Found (value can be #f)
   }
 
+  // %module-public-interface, while a module's own file is being loaded.
+  //
+  // Guile makes this a variable inside the module and ice-9/r5rs reads it directly:
+  //   (module-use! %module-public-interface (resolve-interface '(ice-9 safe-r5rs)))
+  // pscm answered it only from module-ref, so a bare reference was unbound. Binding it here
+  // rather than at define-module time keeps it out of the way of everything else -- binding
+  // it eagerly made (ice-9 defmacro) stop exporting defmacro to the modules that use it.
+  if (sym->data && strcmp(sym->data, "%module-public-interface") == 0) {
+    SCM_Module *iface = scm_ensure_public_interface(module);
+    return iface ? wrap(iface) : wrap(module);
+  }
+
   // 2. Search uses list
   SCM_List *uses = module->uses;
   while (uses) {
     SCM *use_module_scm = uses->data;
     if (is_module(use_module_scm)) {
-      SCM_Module *use_module = cast<SCM_Module>(use_module_scm);
+      SCM_Module *use_module = as<SCM_Module>(use_module_scm);
       var = module_obarray_lookup(use_module, sym);
       if (var) {
         return var;  // Found (value can be #f)
@@ -112,8 +124,8 @@ SCM *module_search_variable(SCM_Module *module, SCM_Symbol *sym) {
   }
 
   // 3. If not found, also search root module (pscm-user) for global variables like %load-path
-  if (g_root_module && module != cast<SCM_Module>(g_root_module)) {
-    SCM_Module *root_module = cast<SCM_Module>(g_root_module);
+  if (g_root_module && module != as<SCM_Module>(g_root_module)) {
+    SCM_Module *root_module = as<SCM_Module>(g_root_module);
     var = module_obarray_lookup(root_module, sym);
     if (var) {
       return var;  // Found (value can be #f)
@@ -127,7 +139,7 @@ SCM *module_search_variable(SCM_Module *module, SCM_Symbol *sym) {
     // Arguments are already evaluated values, not AST nodes
     // Use apply_procedure_with_values to pass them directly without re-evaluation
     SCM *args = scm_list3(wrap(module), wrap(sym), scm_bool_true());
-    SCM *result = apply_procedure_with_values(&g_env, module->binder, cast<SCM_List>(args));
+    SCM *result = apply_procedure_with_values(&g_env, module->binder, as<SCM_List>(args));
     g_in_binder_call = false;
     if (result && !is_falsy(result)) {
       // Binder returns a variable object, unwrap it to get the value
@@ -145,17 +157,17 @@ SCM *module_search_variable(SCM_Module *module, SCM_Symbol *sym) {
     while (specs) {
       SCM *spec = specs->data;
       if (is_pair(spec)) {
-        SCM_List *spec_pair = cast<SCM_List>(spec);
+        SCM_List *spec_pair = as<SCM_List>(spec);
         // spec is (module-name . sym-list)
-        SCM_List *mod_name = cast<SCM_List>(spec_pair->data);
-        SCM_List *sym_list = cast<SCM_List>(spec_pair->next->data);
+        SCM_List *mod_name = as<SCM_List>(spec_pair->data);
+        SCM_List *sym_list = as<SCM_List>(spec_pair->next->data);
 
         // Check if the requested symbol is in sym_list
         SCM_List *s = sym_list;
         while (s) {
           if (s->data && is_sym(s->data) &&
-              cast<SCM_Symbol>(s->data)->len == sym->len &&
-              memcmp(cast<SCM_Symbol>(s->data)->data, sym->data, sym->len) == 0) {
+              as<SCM_Symbol>(s->data)->len == sym->len &&
+              memcmp(as<SCM_Symbol>(s->data)->data, sym->data, sym->len) == 0) {
             // Found: remove this autoload spec first to prevent re-triggering
             if (prev_spec) {
               prev_spec->next = specs->next;
@@ -166,7 +178,7 @@ SCM *module_search_variable(SCM_Module *module, SCM_Symbol *sym) {
             SCM *mod_scm = scm_resolve_module(mod_name);
             if (mod_scm && is_module(mod_scm)) {
               // Add loaded module to current module's uses
-              SCM_Module *loaded = cast<SCM_Module>(mod_scm);
+              SCM_Module *loaded = as<SCM_Module>(mod_scm);
               SCM_Module *interface = loaded->public_interface ? loaded->public_interface : loaded;
               SCM_List *new_use = make_list(wrap(interface));
               new_use->next = module->uses;
@@ -203,7 +215,7 @@ SCM_Module *module_find_variable_module(SCM_Module *module, SCM_Symbol *sym) {
   while (uses) {
     SCM *use_module_scm = uses->data;
     if (is_module(use_module_scm)) {
-      SCM_Module *use_module = cast<SCM_Module>(use_module_scm);
+      SCM_Module *use_module = as<SCM_Module>(use_module_scm);
       if (module_obarray_lookup(use_module, sym)) {
         return use_module;  // Found in use module
       }
@@ -212,8 +224,8 @@ SCM_Module *module_find_variable_module(SCM_Module *module, SCM_Symbol *sym) {
   }
   
   // 3. Check root module
-  if (g_root_module && module != cast<SCM_Module>(g_root_module)) {
-    SCM_Module *root_module = cast<SCM_Module>(g_root_module);
+  if (g_root_module && module != as<SCM_Module>(g_root_module)) {
+    SCM_Module *root_module = as<SCM_Module>(g_root_module);
     if (module_obarray_lookup(root_module, sym)) {
       return root_module;  // Found in root module
     }
@@ -247,7 +259,7 @@ static char *module_name_to_path(SCM_List *name) {
     }
     first = false;
     if (is_sym(current->data)) {
-      SCM_Symbol *sym = cast<SCM_Symbol>(current->data);
+      SCM_Symbol *sym = as<SCM_Symbol>(current->data);
       total_len += sym->len;
     }
     current = current->next;
@@ -270,7 +282,7 @@ static char *module_name_to_path(SCM_List *name) {
     }
     first = false;
     if (is_sym(current->data)) {
-      SCM_Symbol *sym = cast<SCM_Symbol>(current->data);
+      SCM_Symbol *sym = as<SCM_Symbol>(current->data);
       memcpy(p, sym->data, sym->len);
       p += sym->len;
     }
@@ -297,7 +309,7 @@ static bool file_exists(const char *path) {
 SCM *scm_resolve_module(SCM_List *name) {
   // Initialize registry if needed
   if (!g_module_registry) {
-    g_module_registry = (SCM_HashTable *)gc_alloc(GC_HASH, sizeof(SCM_HashTable));
+    g_module_registry = gc_new<SCM_HashTable>(GC_HASH);
     g_module_registry->capacity = 61;
     g_module_registry->size = 0;
     g_module_registry->buckets = (SCM **)calloc(61, sizeof(SCM *));
@@ -327,7 +339,7 @@ SCM *scm_resolve_module(SCM_List *name) {
   // Get %load-path from root module
   SCM *load_path = nullptr;
   if (g_root_module) {
-    SCM_Module *root_module = cast<SCM_Module>(g_root_module);
+    SCM_Module *root_module = as<SCM_Module>(g_root_module);
     SCM_Symbol *load_path_sym = make_sym("%load-path");
     load_path = module_obarray_lookup(root_module, load_path_sym);
   }
@@ -336,10 +348,10 @@ SCM *scm_resolve_module(SCM_List *name) {
   const char *found_path = nullptr;
   char *full_path = nullptr;
   if (load_path && is_pair(load_path)) {
-    SCM_List *path_list = cast<SCM_List>(load_path);
+    SCM_List *path_list = as<SCM_List>(load_path);
     while (path_list && path_list->data) {
       if (is_str(path_list->data)) {
-        SCM_String *path_str = cast<SCM_String>(path_list->data);
+        SCM_String *path_str = as<SCM_String>(path_list->data);
         size_t path_str_len = path_str->len;
         size_t module_path_len = strlen(module_path);
         
@@ -406,7 +418,7 @@ SCM *scm_resolve_module(SCM_List *name) {
     // Create a module-aware environment so procedures defined in this
     // file (including macro transformers) capture the module's obarray
     // in their environment chain via proc->env.
-    SCM_Module *mod = cast<SCM_Module>(module);
+    SCM_Module *mod = as<SCM_Module>(module);
     SCM_Environment *module_env = make_module_environment(mod, &g_env);
 
     // Set current module for define forms (they check scm_current_module
@@ -436,7 +448,7 @@ SCM *scm_resolve_module(SCM_List *name) {
         }
         first = false;
         if (is_sym(name_it->data)) {
-          SCM_Symbol *sym = cast<SCM_Symbol>(name_it->data);
+          SCM_Symbol *sym = as<SCM_Symbol>(name_it->data);
           fprintf(stderr, "%s", sym->data);
         }
         name_it = name_it->next;
@@ -457,7 +469,7 @@ static SCM_Module *scm_ensure_public_interface(SCM_Module *module) {
   }
 
   // Create the interface module
-  SCM_Module *iface = cast<SCM_Module>(scm_make_module(module->name, 31));
+  SCM_Module *iface = as<SCM_Module>(scm_make_module(module->name, 31));
   iface->kind = make_sym("interface");
   iface->public_interface = module; // bidirectional
 
@@ -467,7 +479,7 @@ static SCM_Module *scm_ensure_public_interface(SCM_Module *module) {
   SCM_List *exp = module->exports;
   while (exp) {
     if (exp->data && is_sym(exp->data)) {
-      SCM_Symbol *sym = cast<SCM_Symbol>(exp->data);
+      SCM_Symbol *sym = as<SCM_Symbol>(exp->data);
       SCM *val = module_obarray_lookup(module, sym);
       if (val) {
         scm_c_hash_set_eq(wrap(iface->obarray), wrap(sym), val);
@@ -480,6 +492,53 @@ static SCM_Module *scm_ensure_public_interface(SCM_Module *module) {
 }
 
 // Helper function to export symbol
+// True when `sym` appears in the module's export list.
+static bool module_exports_symbol(SCM_Module *module, SCM_Symbol *sym) {
+  for (SCM_List *exp = module->exports; exp; exp = exp->next) {
+    if (!exp->data || !is_sym(exp->data)) {
+      continue;
+    }
+    SCM_Symbol *e = as<SCM_Symbol>(exp->data);
+    if (e == sym) {
+      return true;
+    }
+    if (e->len == sym->len && e->data && sym->data &&
+        memcmp(e->data, sym->data, (size_t)sym->len) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void module_bind(SCM_Module *module, SCM_Symbol *sym, SCM *val) {
+  if (!module) {
+    return;
+  }
+  scm_c_hash_set_eq(wrap(module->obarray), wrap(sym), val);
+
+  // A module's public interface and the module itself hold separate copies of
+  // each exported binding, so writing one leaves the other stale. Which one a
+  // given `set!` reaches depends on how the name was resolved: use-modules
+  // puts the *interface* into the using module's uses list, so an imported
+  // variable resolves to the interface, while code running inside the module
+  // resolves to the module. Both have to end up consistent, otherwise
+  // (define x 0) (export x) (set! x 1) leaves (module-ref m 'x) reporting 0.
+  //
+  // iface->public_interface points back at the defining module (set up in
+  // scm_ensure_public_interface), which is what lets us find the other side
+  // from either end.
+  SCM_Module *other = module->public_interface;
+  if (other) {
+    // Export lists live on the defining module. If we are holding the
+    // interface, `other` is the defining module; if we are holding the
+    // module, `other` is the interface.
+    SCM_Module *defining = other->public_interface ? other : module;
+    if (module_exports_symbol(defining, sym)) {
+      scm_c_hash_set_eq(wrap(other->obarray), wrap(sym), val);
+    }
+  }
+}
+
 void scm_module_export(SCM_Module *module, SCM_Symbol *sym) {
   // Add to export list
   SCM_List *new_export = make_list(wrap(sym));
@@ -522,9 +581,9 @@ SCM *scm_c_set_current_module(SCM *module) {
 SCM *scm_c_define(const char *name, SCM *val) {
   SCM_Symbol *sym = make_sym(name);
   SCM *module = scm_current_module();
-  SCM_Module *mod = cast<SCM_Module>(module);
+  SCM_Module *mod = as<SCM_Module>(module);
 
-  scm_c_hash_set_eq(wrap(mod->obarray), wrap(sym), val);
+  module_bind(mod, sym, val);
 
   return scm_make_variable(val);
 }
@@ -535,8 +594,8 @@ SCM *scm_c_define(const char *name, SCM *val) {
 // If rst > 0, the function receives a list of remaining arguments.
 SCM *scm_c_define_gsubr(const char *name, int req, int opt, int rst,
                         SCM *(*fcn)(void)) {
-  auto func = (SCM_Function *)gc_alloc(GC_FUNC, sizeof(SCM_Function));
-  auto func_name = (SCM_Symbol *)gc_alloc(GC_SYMBOL, sizeof(SCM_Symbol));
+  auto func = gc_new<SCM_Function>(GC_FUNC);
+  auto func_name = gc_new<SCM_Symbol>(GC_SYMBOL);
   func_name->len = strlen(name);
   func_name->data = new char[func_name->len + 1];
   memcpy(func_name->data, name, func_name->len);
@@ -569,7 +628,7 @@ SCM *scm_c_resolve_module(SCM *name_arg) {
   if (!is_pair(name_arg)) {
     eval_error("resolve-module: module name must be a list");
   }
-  return scm_resolve_module(cast<SCM_List>(name_arg));
+  return scm_resolve_module(as<SCM_List>(name_arg));
 }
 
 // Resolve a module by C string name (Guile 1.8 compatible).
@@ -580,7 +639,7 @@ SCM *scm_c_resolve_module(const char *name) {
     eval_error("scm_c_resolve_module: invalid module name: %s", name);
     return nullptr;
   }
-  return scm_resolve_module(cast<SCM_List>(parsed));
+  return scm_resolve_module(as<SCM_List>(parsed));
 }
 
 SCM *scm_c_module_lookup(SCM *module, const char *name) {
@@ -589,7 +648,7 @@ SCM *scm_c_module_lookup(SCM *module, const char *name) {
     return nullptr;
   }
   SCM_Symbol *sym = make_sym(name);
-  SCM_Module *mod = cast<SCM_Module>(module);
+  SCM_Module *mod = as<SCM_Module>(module);
   SCM *val = module_search_variable(mod, sym);
   if (!val) {
     eval_error("scm_c_module_lookup: unbound variable: %s", name);
@@ -604,8 +663,8 @@ SCM *scm_c_module_define(SCM *module, const char *name, SCM *val) {
     return nullptr;
   }
   SCM_Symbol *sym = make_sym(name);
-  SCM_Module *mod = cast<SCM_Module>(module);
-  scm_c_hash_set_eq(wrap(mod->obarray), wrap(sym), val);
+  SCM_Module *mod = as<SCM_Module>(module);
+  module_bind(mod, sym, val);
   return scm_make_variable(val);
 }
 
@@ -618,8 +677,8 @@ SCM *scm_module_lookup(SCM *module, SCM *sym) {
     eval_error("module-lookup: expected symbol");
     return nullptr;
   }
-  SCM_Module *mod = cast<SCM_Module>(module);
-  SCM_Symbol *s = cast<SCM_Symbol>(sym);
+  SCM_Module *mod = as<SCM_Module>(module);
+  SCM_Symbol *s = as<SCM_Symbol>(sym);
   SCM *val = module_search_variable(mod, s);
   if (!val) {
     eval_error("module-lookup: unbound variable");
@@ -637,9 +696,9 @@ SCM *scm_module_define(SCM *module, SCM *sym, SCM *val) {
     eval_error("module-define: expected symbol");
     return nullptr;
   }
-  SCM_Module *mod = cast<SCM_Module>(module);
-  SCM_Symbol *s = cast<SCM_Symbol>(sym);
-  scm_c_hash_set_eq(wrap(mod->obarray), wrap(s), val);
+  SCM_Module *mod = as<SCM_Module>(module);
+  SCM_Symbol *s = as<SCM_Symbol>(sym);
+  module_bind(mod, s, val);
   return scm_make_variable(val);
 }
 
@@ -672,8 +731,8 @@ SCM *scm_c_module_ref(SCM_List *args) {
     default_val = args->next->next->data;
   }
   
-  SCM_Module *mod = cast<SCM_Module>(module);
-  SCM_Symbol *sym = cast<SCM_Symbol>(symbol);
+  SCM_Module *mod = as<SCM_Module>(module);
+  SCM_Symbol *sym = as<SCM_Symbol>(symbol);
   
   // Special handling for %module-public-interface
   if (strcmp(sym->data, "%module-public-interface") == 0) {
@@ -701,6 +760,30 @@ SCM *scm_c_module_ref(SCM_List *args) {
   return nullptr;
 }
 
+// (module-set! module symbol value) -- bind SYMBOL in MODULE.
+//
+// ice-9/format.scm ends with (module-set! the-root-module 'format format) so that the
+// procedure is reachable from everywhere, which needs both this and the-root-module below.
+SCM *scm_c_module_set(SCM *module, SCM *symbol, SCM *value) {
+  if (!is_module(module)) {
+    eval_error("module-set!: expected a module");
+    return nullptr;
+  }
+  if (!is_sym(symbol)) {
+    eval_error("module-set!: expected a symbol");
+    return nullptr;
+  }
+  SCM_Module *mod = as<SCM_Module>(module);
+  SCM_Symbol *sym = as<SCM_Symbol>(symbol);
+  SCM *existing = scm_module_variable(mod, sym, false);
+  if (existing) {
+    existing->value = value;
+  } else {
+    module_bind(mod, sym, value);
+  }
+  return value;
+}
+
 SCM *scm_c_module_bound_p(SCM *module, SCM *symbol) {
   if (!is_module(module)) {
     eval_error("module-bound?: expected module");
@@ -709,8 +792,8 @@ SCM *scm_c_module_bound_p(SCM *module, SCM *symbol) {
     eval_error("module-bound?: expected symbol");
   }
   
-  SCM_Module *mod = cast<SCM_Module>(module);
-  SCM_Symbol *sym = cast<SCM_Symbol>(symbol);
+  SCM_Module *mod = as<SCM_Module>(module);
+  SCM_Symbol *sym = as<SCM_Symbol>(symbol);
   SCM *var = scm_module_variable(mod, sym, false);
   
   return var && !is_falsy(var) ? scm_bool_true() : scm_bool_false();
@@ -732,14 +815,14 @@ SCM *eval_define_module(SCM_Environment *env, SCM_List *l) {
     eval_error("define-module: module name must be a list");
   }
   
-  SCM_List *name = cast<SCM_List>(name_scm);
+  SCM_List *name = as<SCM_List>(name_scm);
   
   // Parse options (simplified version, only handle basic options)
   SCM_List *options = l->next->next;
   
   // Check if module already exists in registry (e.g., created by scm_resolve_module)
   if (!g_module_registry) {
-    g_module_registry = (SCM_HashTable *)gc_alloc(GC_HASH, sizeof(SCM_HashTable));
+    g_module_registry = gc_new<SCM_HashTable>(GC_HASH);
     g_module_registry->capacity = 61;
     g_module_registry->size = 0;
     g_module_registry->buckets = (SCM **)calloc(61, sizeof(SCM *));
@@ -769,19 +852,29 @@ SCM *eval_define_module(SCM_Environment *env, SCM_List *l) {
   while (opts) {
     SCM *kw = opts->data;
     if (is_sym(kw)) {
-      const char *kw_name = cast<SCM_Symbol>(kw)->data;
+      const char *kw_name = as<SCM_Symbol>(kw)->data;
+      // A keyword is stored as " #:name" now that keywords are distinct from plain
+      // symbols; compare against the name itself.
+      //
+      // ice-9 files also write a bare ":use-module" -- a plain symbol with a leading colon,
+      // which Guile 1.8 accepts -- so strip that too. Without it every :use-module and
+      // :export in an ice-9 module was silently ignored: the option fell through every
+      // branch, the dependency was never recorded, and (ice-9 cons2) could not see
+      // (ice-9 prov)'s exports.
+      if (kw_name[0] == ' ' && kw_name[1] == '#' && kw_name[2] == ':') kw_name += 3;
+      else if (kw_name[0] == ':') kw_name += 1;
 
       if (strcmp(kw_name, "use-module") == 0 && opts->next) {
         // #:use-module (mod-name)
         SCM *mod_name = opts->next->data;
         if (is_pair(mod_name)) {
-          SCM *resolved = scm_resolve_module(cast<SCM_List>(mod_name));
+          SCM *resolved = scm_resolve_module(as<SCM_List>(mod_name));
           if (resolved && is_module(resolved)) {
-            SCM_Module *use_mod = cast<SCM_Module>(resolved);
+            SCM_Module *use_mod = as<SCM_Module>(resolved);
             SCM_Module *iface = use_mod->public_interface ? use_mod->public_interface : use_mod;
             SCM_List *node = make_list(wrap(iface));
-            node->next = cast<SCM_Module>(module_scm)->uses;
-            cast<SCM_Module>(module_scm)->uses = node;
+            node->next = as<SCM_Module>(module_scm)->uses;
+            as<SCM_Module>(module_scm)->uses = node;
           }
         }
         opts = opts->next;
@@ -790,14 +883,14 @@ SCM *eval_define_module(SCM_Environment *env, SCM_List *l) {
         // #:export sym ...
         opts = opts->next;
         while (opts && opts->data && is_sym(opts->data)) {
-          scm_module_export(cast<SCM_Module>(module_scm),
-                            cast<SCM_Symbol>(opts->data));
+          scm_module_export(as<SCM_Module>(module_scm),
+                            as<SCM_Symbol>(opts->data));
           opts = opts->next;
         }
         continue; // already advanced past the symbols
       }
       else if (strcmp(kw_name, "pure") == 0) {
-        cast<SCM_Module>(module_scm)->kind = make_sym("pure");
+        as<SCM_Module>(module_scm)->kind = make_sym("pure");
       }
       else if (strcmp(kw_name, "autoload") == 0 && opts->next) {
         // #:autoload (mod-name) sym ...
@@ -805,7 +898,7 @@ SCM *eval_define_module(SCM_Environment *env, SCM_List *l) {
         // opts->next->next... are the symbols, e.g. (lazy-func ...)
         SCM *mod_name_spec = opts->next->data;
         if (is_pair(mod_name_spec)) {
-          SCM_List *mod_name = cast<SCM_List>(mod_name_spec);
+          SCM_List *mod_name = as<SCM_List>(mod_name_spec);
           // Collect symbols from opts->next->next onward
           SCM_List *sym_tail = opts->next->next;
           // Build symbol list: (sym1 sym2 ...)
@@ -826,15 +919,15 @@ SCM *eval_define_module(SCM_Environment *env, SCM_List *l) {
             autoload_spec->is_dotted = false;
             // Prepend to module's autoload_specs
             SCM_List *node = make_list(wrap(autoload_spec));
-            node->next = cast<SCM_Module>(module_scm)->autoload_specs;
-            cast<SCM_Module>(module_scm)->autoload_specs = node;
+            node->next = as<SCM_Module>(module_scm)->autoload_specs;
+            as<SCM_Module>(module_scm)->autoload_specs = node;
           }
         }
         opts = opts->next;
       }
       else if (strcmp(kw_name, "no-backtrace") == 0) {
         // Flag stored for future use in error.cc
-        cast<SCM_Module>(module_scm)->kind = make_sym("no-backtrace");
+        as<SCM_Module>(module_scm)->kind = make_sym("no-backtrace");
       }
     }
     opts = opts->next;
@@ -849,7 +942,7 @@ SCM *eval_define_module(SCM_Environment *env, SCM_List *l) {
 // use-modules special form
 SCM *eval_use_modules(SCM_Environment *env, SCM_List *l) {
   // Syntax: (use-modules spec ...)
-  SCM_Module *current = cast<SCM_Module>(scm_current_module());
+  SCM_Module *current = as<SCM_Module>(scm_current_module());
   
   // l is (use-modules spec ...), so specs start from l->next
   SCM_List *specs = l->next;
@@ -857,10 +950,10 @@ SCM *eval_use_modules(SCM_Environment *env, SCM_List *l) {
     SCM *spec_scm = specs->data;
     // spec can be a module name list, e.g. (ice-9 common-list)
     if (is_pair(spec_scm)) {
-      SCM_List *name = cast<SCM_List>(spec_scm);
+      SCM_List *name = as<SCM_List>(spec_scm);
       SCM *module_scm = scm_resolve_module(name);
       print_list(name); printf("\n");
-      SCM_Module *module = cast<SCM_Module>(module_scm);
+      SCM_Module *module = as<SCM_Module>(module_scm);
       
       // Get module's public interface
       SCM_Module *interface = module->public_interface;
@@ -885,14 +978,14 @@ SCM *eval_use_modules(SCM_Environment *env, SCM_List *l) {
 // export special form
 SCM *eval_export(SCM_Environment *env, SCM_List *l) {
   // Syntax: (export symbol ...)
-  SCM_Module *module = cast<SCM_Module>(scm_current_module());
+  SCM_Module *module = as<SCM_Module>(scm_current_module());
   
   // l is (export symbol ...), so symbols start from l->next
   SCM_List *symbols = l->next;
   while (symbols) {
     SCM *sym_scm = symbols->data;
     if (is_sym(sym_scm)) {
-      scm_module_export(module, cast<SCM_Symbol>(sym_scm));
+      scm_module_export(module, as<SCM_Symbol>(sym_scm));
     }
     symbols = symbols->next;
   }
@@ -905,7 +998,7 @@ SCM *eval_export(SCM_Environment *env, SCM_List *l) {
 SCM *eval_re_export(SCM_Environment *env, SCM_List *l) {
   // Syntax: (re-export symbol ...)
   // Similar to export, but used to re-export symbols from other modules
-  SCM_Module *module = cast<SCM_Module>(scm_current_module());
+  SCM_Module *module = as<SCM_Module>(scm_current_module());
   
   // l is (re-export symbol ...), so symbols start from l->next
   SCM_List *symbols = l->next;
@@ -913,7 +1006,7 @@ SCM *eval_re_export(SCM_Environment *env, SCM_List *l) {
     SCM *sym_scm = symbols->data;
     if (is_sym(sym_scm)) {
       // Check if symbol is available in current module (from uses or obarray)
-      SCM_Symbol *sym = cast<SCM_Symbol>(sym_scm);
+      SCM_Symbol *sym = as<SCM_Symbol>(sym_scm);
       SCM *var = module_search_variable(module, sym);
       if (!var) {
         // Symbol not found, but we still add it to exports
@@ -942,15 +1035,15 @@ SCM *eval_define_public(SCM_Environment *env, SCM_List *l) {
     SCM *name_scm = l->next->data;
     if (is_pair(name_scm)) {
       // (name args ...) form
-      SCM_List *name_list = cast<SCM_List>(name_scm);
+      SCM_List *name_list = as<SCM_List>(name_scm);
       if (name_list && name_list->data && is_sym(name_list->data)) {
         name_scm = name_list->data;
       }
     }
     
     if (is_sym(name_scm)) {
-      SCM_Symbol *sym = cast<SCM_Symbol>(name_scm);
-      scm_module_export(cast<SCM_Module>(scm_current_module()), sym);
+      SCM_Symbol *sym = as<SCM_Symbol>(name_scm);
+      scm_module_export(as<SCM_Module>(scm_current_module()), sym);
     }
   }
   
@@ -982,7 +1075,7 @@ SCM *scm_c_module_map(SCM_List *args) {
     return nullptr;
   }
   
-  SCM_Module *mod = cast<SCM_Module>(module);
+  SCM_Module *mod = as<SCM_Module>(module);
   
   // Collect results by iterating over module's obarray
   SCM_List *result_head = nullptr;
@@ -992,10 +1085,10 @@ SCM *scm_c_module_map(SCM_List *args) {
   for (size_t i = 0; i < mod->obarray->capacity; i++) {
     SCM *bucket = mod->obarray->buckets[i];
     if (bucket && !is_nil(bucket)) {
-      auto l = cast<SCM_List>(bucket);
+      auto l = as<SCM_List>(bucket);
       while (l) {
         if (is_pair(l->data)) {
-          auto entry = cast<SCM_List>(l->data);
+          auto entry = as<SCM_List>(l->data);
           if (entry->data && entry->next) {
             SCM *key = entry->data;  // Symbol
             SCM *value = entry->next->data;  // Variable value
@@ -1062,13 +1155,13 @@ SCM *scm_c_module_use(SCM_List *args) {
   }
   
   SCM *spec = args->next->data;
-  SCM_Module *mod = cast<SCM_Module>(module);
+  SCM_Module *mod = as<SCM_Module>(module);
   
   // spec can be a module name list or a module object
   SCM *use_module = nullptr;
   if (is_pair(spec)) {
     // spec is a module name list, resolve it
-    SCM_List *name = cast<SCM_List>(spec);
+    SCM_List *name = as<SCM_List>(spec);
     use_module = scm_resolve_module(name);
   } else if (is_module(spec)) {
     // spec is already a module object
@@ -1083,7 +1176,7 @@ SCM *scm_c_module_use(SCM_List *args) {
     return nullptr;
   }
   
-  SCM_Module *use_mod = cast<SCM_Module>(use_module);
+  SCM_Module *use_mod = as<SCM_Module>(use_module);
   
   // Get module's public interface
   SCM_Module *interface = use_mod->public_interface;
@@ -1125,7 +1218,7 @@ SCM *scm_c_define_module(const char *name,
     eval_error("scm_c_define_module: invalid module name: %s", name);
     return nullptr;
   }
-  SCM_List *name_list = cast<SCM_List>(parsed);
+  SCM_List *name_list = as<SCM_List>(parsed);
 
   SCM *module = scm_resolve_module(name_list);
   if (!module || !is_module(module)) {
@@ -1151,8 +1244,8 @@ SCM *scm_c_set_module_binder(SCM *module, SCM *proc) {
   if (!is_proc(proc)) {
     eval_error("set-module-binder!: expected procedure");
   }
-  SCM_Module *mod = cast<SCM_Module>(module);
-  mod->binder = cast<SCM_Procedure>(proc);
+  SCM_Module *mod = as<SCM_Module>(module);
+  mod->binder = as<SCM_Procedure>(proc);
   return scm_none();
 }
 
@@ -1163,17 +1256,17 @@ void scm_c_use_module(const char *name) {
     eval_error("scm_c_use_module: invalid module name: %s", name);
     return;
   }
-  SCM *module = scm_resolve_module(cast<SCM_List>(parsed));
+  SCM *module = scm_resolve_module(as<SCM_List>(parsed));
   if (!module || !is_module(module)) {
     eval_error("scm_c_use_module: module not found: %s", name);
     return;
   }
 
   SCM *current = scm_current_module();
-  SCM_Module *mod = cast<SCM_Module>(current);
+  SCM_Module *mod = as<SCM_Module>(current);
 
   // Resolve through public_interface (like eval_use_modules and scm_c_module_use do)
-  SCM_Module *use_mod = cast<SCM_Module>(module);
+  SCM_Module *use_mod = as<SCM_Module>(module);
   SCM_Module *interface = use_mod->public_interface;
   if (!interface) {
     interface = use_mod;
@@ -1198,7 +1291,7 @@ void init_modules() {
   g_current_module = g_root_module;
   
   // Initialize module registry
-  g_module_registry = (SCM_HashTable *)gc_alloc(GC_HASH, sizeof(SCM_HashTable));
+  g_module_registry = gc_new<SCM_HashTable>(GC_HASH);
   g_module_registry->capacity = 61;
   g_module_registry->size = 0;
   g_module_registry->buckets = (SCM **)calloc(61, sizeof(SCM *));
@@ -1214,8 +1307,28 @@ void init_modules() {
   scm_define_function("current-module", 0, 0, 0, scm_c_current_module);
   scm_define_function("set-current-module", 1, 0, 0, scm_c_set_current_module);
   scm_define_function("resolve-module", 1, 0, 0, +[](SCM *name_arg) -> SCM * { return scm_c_resolve_module(name_arg); });
+  // (resolve-interface '(foo bar)) -> the module's public interface.
+  //
+  // Guile exposes this separately from resolve-module because a module's
+  // internals are private; only its exported bindings are visible through the
+  // interface. module-use! / use-modules operate on the interface, not on the
+  // module itself. pscm already builds the interface lazily in
+  // scm_ensure_public_interface() for use-modules, so this only exposes it.
+  scm_define_function("resolve-interface", 1, 0, 0, +[](SCM *name_arg) -> SCM * {
+    SCM *mod = scm_c_resolve_module(name_arg);
+    if (!mod || !is_module(mod)) {
+      return mod;
+    }
+    return wrap((SCM_Module *)scm_ensure_public_interface(as<SCM_Module>(mod)));
+  });
   scm_define_vararg_function("module-ref", scm_c_module_ref);
   scm_define_function("module-bound?", 2, 0, 0, scm_c_module_bound_p);
+  scm_define_function("module-set!", 3, 0, 0, scm_c_module_set);
+  // the-root-module is a *variable* holding the module, not a procedure: ice-9 writes
+  // (module-set! the-root-module 'format format).
+  if (g_root_module) {
+    module_bind(as<SCM_Module>(g_root_module), make_sym("the-root-module"), g_root_module);
+  }
   scm_define_function("module?", 1, 0, 0, scm_c_module_p);
   scm_define_vararg_function("module-map", scm_c_module_map);
   scm_define_vararg_function("module-use!", scm_c_module_use);

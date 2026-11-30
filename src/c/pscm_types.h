@@ -57,6 +57,12 @@ struct SCM_List {
 struct SCM_Symbol {
   char *data;
   int len;
+  // The special form this symbol names, or 0.
+  //
+  // Guile tags its special forms at read time -- SCM_IM_IF is the integer 5 -- so ceval dispatches
+  // on an integer instead of testing interned pointers one at a time. Stamped once, when the
+  // table of special forms is built; see eval.cc.
+  unsigned char isym;
 };
 
 struct SCM_String {
@@ -78,6 +84,29 @@ struct SCM_Procedure {
   SCM_List *args;
   SCM_List *body;
   SCM_Environment *env;
+
+  // Shape of the parameter list, computed once in make_proc().
+  //
+  // apply_procedure() used to re-derive this on every call by walking the
+  // parameter list to find whether the last parameter was dotted. That list is
+  // fixed for the lifetime of the procedure, so the walk was pure repetition
+  // on the hottest path in the interpreter.
+  short n_req_args;          // number of fixed parameters
+  bool has_rest_param;       // trailing . rest parameter present
+  SCM_Symbol *rest_param;    // the rest parameter's symbol, or null
+
+  // Compiled code for the body, or null when the body was not compilable (or
+  // has not been compiled yet). Owned by the procedure; see bytecode.cc for
+  // the lifetime rules.
+  struct BytecodeFunction *bytecode;
+
+  // Properties, as an alist of (KEY . VALUE), or null when there are none.
+  //
+  // Guile's procedure properties are a hash table on every procedure. Only one user needs
+  // them here: ice-9/optargs.scm attaches the original parameter list to the procedure that
+  // define* builds (set-procedure-property! p 'arglist ...), which procedure->arglist reads
+  // back. An alist costs nothing until something writes to it.
+  SCM *properties;
 };
 
 struct SCM_Function {
@@ -96,12 +125,27 @@ struct SCM_Continuation {
   SCM_List *wind_chain; // Saved wind chain when continuation was created
   SCM *saved_module;    // Saved current module when continuation was created
   long *stack_src;      // Saved stack source address at capture time (cont_base - stack_size)
+  // Lexical environment that was current at capture time. The saved stack
+  // image refers to this environment by raw pointer, so it must be kept alive
+  // for as long as the continuation exists. Without it the GC could collect
+  // the environment (it was only reachable from the stack snapshot, which is
+  // opaque to the collector) and replaying the continuation dereferenced
+  // freed memory.
+  SCM_Environment *saved_env;
 };
 
 struct SCM_Macro {
   SCM_Symbol *name;
   SCM_Procedure *transformer; // Macro transformer procedure
   SCM_Environment *env;       // Environment where macro was defined
+  // 0: define-macro's calling convention -- the call's arguments are bound to the
+  //    transformer's parameters one by one.
+  // 2: Guile's procedure->memoizing-macro -- the transformer is called as
+  //    (code expression environment) and returns the replacement code.
+  //
+  // Guile distinguishes these with SCM_MACRO_TYPE (libguile/macros.c, makmac); psyntax
+  // installs its expanders through the type-2 form, so hosting it needs the same split.
+  int type;
 };
 
 struct SCM_HashTable {
@@ -166,18 +210,40 @@ struct SCM_Port {
 
 struct SCM_Environment {
   struct Entry {
-    char *key;
+    // The symbol this binding is for. Symbols are interned, so equal names
+    // share one pointer and lookup compares addresses. The spelling lives in
+    // sym->data, whose lifetime the intern table guarantees, so entries no
+    // longer keep their own copy of the name.
+    SCM_Symbol *sym;
     SCM *value;
   };
 
   struct List {
-    Entry *data;
+    Entry data_store;  // inline: one allocation per binding instead of two
+    Entry *data;       // always &data_store; kept so existing readers are unchanged
     List *next;
   };
 
   List dummy;
   SCM_Environment *parent;
   SCM_Module *module;  // if non-null, search this module's obarray+uses during lookup
+
+  // Optional hash index over this environment's own entries, built once the
+  // list grows past a threshold.
+  //
+  // Lookups walk the whole lexical parent chain, and the root of that chain is
+  // g_env with a couple of hundred builtins in it. Every unresolved name --
+  // which is most of them, since a call like (fib ...) misses every lexical
+  // frame before it reaches the global binding -- paid a linear scan over all
+  // of them. Measured on fib(23): 2.1M lookups scanning an average of 70
+  // entries each, 150M comparisons.
+  //
+  // The list stays authoritative (it defines shadowing order and is what
+  // trace_env/sweep_env walk); this is purely an accelerator keyed on the
+  // interned symbol pointer.
+  Entry **index;    // open-addressed, size is a power of two
+  size_t index_cap;
+  size_t index_count;
 };
 
 // Print state structure (compatible with Guile 1.8)

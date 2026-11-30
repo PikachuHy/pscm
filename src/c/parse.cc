@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 #include "error.h"
 #include <ctype.h>
@@ -308,13 +309,58 @@ static char consume(Parser *p) {
   return c;
 }
 
+SCM *scm_make_ratio(int64_t numerator, int64_t denominator);
+
 // Parse a number (only if it starts with a digit, or +/- followed by a digit)
 static SCM *parse_number(Parser *p) {
   const char *start = p->pos;
   int start_line = p->line;
   int start_column = p->column;
   bool negative = false;
-  
+
+  // Radix prefixes: #x #o #b #d, upper or lower case, optionally after a sign.
+  //
+  // Guile 1.8 reads these and pscm did not, so ice-9/format.scm -- which writes #x20 for the
+  // control-character threshold -- failed to parse at all, and any program using a hex
+  // literal was rejected.
+  {
+    const char *q = p->pos;
+    bool neg = false;
+    if (*q == '-') { neg = true; q++; }
+    else if (*q == '+') { q++; }
+    if (q[0] == '#' && q[1]) {
+      int radix = 0;
+      char k = (char)tolower((unsigned char)q[1]);
+      if (k == 'x') radix = 16;
+      else if (k == 'o') radix = 8;
+      else if (k == 'b') radix = 2;
+      else if (k == 'd') radix = 10;
+      if (radix) {
+        const char *digits = q + 2;
+        if (!isxdigit((unsigned char)*digits) || (radix == 8 && !isdigit((unsigned char)*digits)) ||
+            (radix == 2 && (*digits != '0' && *digits != '1')) ||
+            (radix == 10 && !isdigit((unsigned char)*digits))) {
+          return nullptr;
+        }
+        long value = 0;
+        while (*digits) {
+          int d;
+          if (*digits >= '0' && *digits <= '9') d = *digits - '0';
+          else if (*digits >= 'a' && *digits <= 'f') d = *digits - 'a' + 10;
+          else if (*digits >= 'A' && *digits <= 'F') d = *digits - 'A' + 10;
+          else break;              // end of the literal, not an error
+          if (d >= radix) return nullptr;
+          value = value * radix + d;
+          digits++;
+        }
+        p->pos = digits;
+        p->column += (int)(digits - start);
+        int64_t result = neg ? -(int64_t)value : (int64_t)value;
+        return make_int(result);
+      }
+    }
+  }
+
   // Only parse as number if it starts with a digit, or +/- followed by a digit
   if (*p->pos == '-') {
     // Check if next char is a digit
@@ -343,6 +389,26 @@ static SCM *parse_number(Parser *p) {
     p->column++;
   }
   
+  // Rational literal: 6/4 reads as the ratio 3/2, as Guile does.
+  //
+  // Only the "/" immediately after the integer part with a digit after it, so
+  // that the symbol / and a trailing / in an identifier are unaffected.
+  if (*p->pos == '/' && isdigit((unsigned char)p->pos[1])) {
+    p->pos++;
+    p->column++;
+    long denom = 0;
+    while (isdigit((unsigned char)*p->pos)) {
+      denom = denom * 10 + (*p->pos - '0');
+      p->pos++;
+      p->column++;
+    }
+    if (denom == 0) {
+      eval_error("read: zero denominator in ratio");
+      return nullptr;
+    }
+    return scm_make_ratio(negative ? -int_part : int_part, denom);
+  }
+
   // Check for decimal point
   bool is_float = false;
   double float_value = (double)int_part;
@@ -414,7 +480,7 @@ static SCM *parse_number(Parser *p) {
   }
   
   // Create SCM object
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
+  SCM *scm = gc_new<SCM>(GC_SCM);
   if (is_float) {
     scm->type = SCM::FLOAT;
     scm->value = double_to_ptr(float_value);
@@ -599,7 +665,7 @@ static SCM *parse_vector(Parser *p) {
     
     pop_parse_stack();  // Successfully parsed empty vector
     
-    auto vec = (SCM_Vector *)gc_alloc(GC_VECTOR, sizeof(SCM_Vector));
+    auto vec = gc_new<SCM_Vector>(GC_VECTOR);
     vec->elements = nullptr;
     vec->length = 0;
     
@@ -644,7 +710,7 @@ static SCM *parse_vector(Parser *p) {
     current = current->next;
   }
   
-  auto vec = (SCM_Vector *)gc_alloc(GC_VECTOR, sizeof(SCM_Vector));
+  auto vec = gc_new<SCM_Vector>(GC_VECTOR);
   vec->length = count;
   if (count > 0) {
     vec->elements = new SCM*[count];
@@ -761,16 +827,13 @@ static SCM *parse_string(Parser *p) {
   *dst = '\0';
   
   // Create string object directly
-  SCM_String *s = (SCM_String *)gc_alloc(GC_STRING, sizeof(SCM_String));
+  SCM_String *s = gc_new<SCM_String>(GC_STRING);
   s->data = str_data;  // Use the allocated buffer directly
   s->len = actual_len;
   
   pop_parse_stack();  // Successfully parsed string
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::STR;
-  scm->value = s;
-  scm->source_loc = nullptr;
+  SCM *scm = wrap((SCM_String *)s);
   set_source_location(scm, p->filename, start_line, start_column);
   return scm;
 }
@@ -876,9 +939,7 @@ static SCM *parse_quote(Parser *p) {
     SCM *quote_sym = scm_sym_quote();
     SCM_List *list = make_list(quote_sym, quoted);
     
-    SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-    scm->type = SCM::LIST;
-    scm->value = list;
+    SCM *scm = wrap((SCM_List *)list);
     return scm;
   }
   
@@ -902,9 +963,7 @@ static SCM *parse_quote(Parser *p) {
     
     pop_parse_stack();  // Successfully parsed quote
     
-    SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-    scm->type = SCM::LIST;
-    scm->value = list;
+    SCM *scm = wrap((SCM_List *)list);
     return scm;
   }
 
@@ -936,9 +995,7 @@ static SCM *parse_quasiquote(Parser *p) {
   
   pop_parse_stack();  // Successfully parsed quasiquote
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::LIST;
-  scm->value = list;
+  SCM *scm = wrap((SCM_List *)list);
   return scm;
 }
 
@@ -964,9 +1021,7 @@ static SCM *parse_unquote_in_list(Parser *p) {
     SCM *unquote_splicing_sym = scm_sym_unquote_splicing();
     SCM_List *list = make_list(unquote_splicing_sym, expr);
     
-    SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-    scm->type = SCM::LIST;
-    scm->value = list;
+    SCM *scm = wrap((SCM_List *)list);
     return scm;
   }
   
@@ -990,9 +1045,7 @@ static SCM *parse_unquote_in_list(Parser *p) {
     SCM *unquote_sym = scm_sym_unquote();
     SCM_List *list = make_list(unquote_sym, quoted);
     
-    SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-    scm->type = SCM::LIST;
-    scm->value = list;
+    SCM *scm = wrap((SCM_List *)list);
     return scm;
   }
   
@@ -1009,9 +1062,7 @@ static SCM *parse_unquote_in_list(Parser *p) {
     SCM *unquote_sym = scm_sym_unquote();
     SCM_List *list = make_list(unquote_sym, inner_unquote);
     
-    SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-    scm->type = SCM::LIST;
-    scm->value = list;
+    SCM *scm = wrap((SCM_List *)list);
     return scm;
   }
   
@@ -1024,9 +1075,7 @@ static SCM *parse_unquote_in_list(Parser *p) {
   SCM *unquote_sym = scm_sym_unquote();
   SCM_List *list = make_list(unquote_sym, expr);
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::LIST;
-  scm->value = list;
+  SCM *scm = wrap((SCM_List *)list);
   return scm;
 }
 
@@ -1175,9 +1224,7 @@ static SCM *parse_list(Parser *p) {
   pop_parse_stack();  // Successfully parsed list
   
   if (dummy.next) {
-    SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-    scm->type = SCM::LIST;
-    scm->value = dummy.next;
+    SCM *scm = wrap((SCM_List *)dummy.next);
     scm->source_loc = nullptr;  // Initialize to nullptr
     set_source_location(scm, p->filename, start_line, start_column);
     return scm;
@@ -1220,9 +1267,24 @@ static SCM *parse_expr(Parser *p) {
   
   // #:keyword syntax (Guile style keywords like #:use-module, #:export, etc.)
   if (p->pos[0] == '#' && p->pos[1] == ':') {
+    int kw_line = p->line;
+    int kw_col = p->column;
     p->pos += 2; // skip #:
-    // Read the keyword name as a symbol
+    // Read the keyword name and give it a representation that cannot collide with an
+    // ordinary symbol: Guile 1.8's keywords are a separate type, and `(eq? #:foo
+    // 'foo)` is #f there. A leading " #:" makes that distinction in an interned
+    // symbol name -- a space cannot start an ordinary symbol, and the writer turns
+    // the prefix back into `#:`.
     SCM *result = parse_symbol(p);
+    if (result && is_sym(result)) {
+      SCM_Symbol *plain = as<SCM_Symbol>(result);
+      char *buf = new char[plain->data ? strlen(plain->data) + 4 : 4];
+      snprintf(buf, plain->data ? strlen(plain->data) + 4 : 4, " #:%s", plain->data ? plain->data : "");
+      SCM *kw = create_sym(buf, strlen(buf));
+      delete[] buf;
+      set_source_location(kw, p->filename, kw_line, kw_col);
+      return kw;
+    }
     if (!result) {
       parse_error(p, "expected identifier after #:");
     }

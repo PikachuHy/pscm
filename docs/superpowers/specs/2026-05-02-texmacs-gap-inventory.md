@@ -1,5 +1,13 @@
 # TeXmacs Compatibility Gap Inventory
 
+> **⚠ Superseded (2026-11-24):** The loading milestones claimed in this
+> document were never actually measured. The harnesses that produced them
+> hardcoded an absolute path to one developer's machine and swallowed every
+> load error, then printed a success banner that ctest matched. Re-running the
+> drivers showed **0 of the 703 files loaded**. See
+> `2026-11-24-test-measurement-audit.md`. Treat the checkboxes below as
+> aspirations until a run with `TEXMACS_PATH` set reproduces them.
+
 **Date**: 2026-05-02
 **Based on**: Incremental loading of TeXmacs init-texmacs.scm through pscm (Phase 3)
 

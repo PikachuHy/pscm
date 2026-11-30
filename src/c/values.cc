@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 
 // values: Return its arguments as a list
@@ -40,11 +41,11 @@ SCM *eval_call_with_values(SCM_Environment *env, SCM_List *l) {
   // Call producer to get values
   SCM *values_result;
   if (is_proc(producer)) {
-    SCM_Procedure *proc = cast<SCM_Procedure>(producer);
+    SCM_Procedure *proc = as<SCM_Procedure>(producer);
     values_result = apply_procedure(env, proc, nullptr);
   } else {
     // Function - need to call it
-    SCM_Function *func = cast<SCM_Function>(producer);
+    SCM_Function *func = as<SCM_Function>(producer);
     SCM_List func_call;
     func_call.data = producer;
     func_call.next = nullptr;
@@ -55,7 +56,7 @@ SCM *eval_call_with_values(SCM_Environment *env, SCM_List *l) {
   // If it's not a pair, wrap it in a list
   SCM_List *values_list;
   if (is_pair(values_result)) {
-    values_list = cast<SCM_List>(values_result);
+    values_list = as<SCM_List>(values_result);
   } else if (is_nil(values_result)) {
     values_list = nullptr;
   } else {
@@ -73,11 +74,11 @@ SCM *eval_call_with_values(SCM_Environment *env, SCM_List *l) {
   // Apply consumer to the values
   // Build argument list from values_list
   if (is_proc(consumer)) {
-    SCM_Procedure *proc = cast<SCM_Procedure>(consumer);
+    SCM_Procedure *proc = as<SCM_Procedure>(consumer);
     return apply_procedure_with_values(env, proc, values_list);
   } else {
     // Function - need to call it with the values
-    SCM_Function *func = cast<SCM_Function>(consumer);
+    SCM_Function *func = as<SCM_Function>(consumer);
     SCM_List func_call;
     func_call.data = consumer;
     func_call.next = values_list;

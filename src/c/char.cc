@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 #include <ctype.h>
 
@@ -12,10 +13,7 @@ SCM *scm_c_char_to_integer(SCM *arg) {
     return nullptr;
   }
   char ch = scm_to_char(arg);
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::NUM;
-  scm->value = (void*)(int64_t)(unsigned char)ch;
-  scm->source_loc = nullptr;
+  SCM *scm = make_int((int64_t)(unsigned char)ch);
   return scm;
 }
 

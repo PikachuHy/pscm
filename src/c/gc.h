@@ -42,6 +42,7 @@ enum TypeTag : uint8_t {
   GC_MACRO,    // struct SCM_Macro
   GC_VARIABLE, // struct SCM_Variable
   GC_SMOB,     // struct SCM_Smob
+  GC_ENV_NODE, // struct SCM_Environment::List -- one binding
   GC_TYPE_COUNT
 };
 
@@ -89,6 +90,23 @@ inline bool is_valid_block(const void *p) {
          ((const GCBlock *)p)->gc_magic == GC_MAGIC;
 }
 
+// Validate an *object* pointer (the payload address, e.g. an SCM*), i.e. the
+// pointer that block_to_obj() would have produced. This is the check to use
+// before dereferencing a pointer that came out of a lookup and might be
+// stale: environment variables can legitimately hold a null value, and a
+// freed object's memory may since have been reused for something else.
+//
+// Note that this can only prove a pointer is *plausible*. It catches nulls,
+// wild addresses, and pointers outside the heap, which is the common failure
+// mode; it cannot detect a poisoned pointer that happens to land in a live
+// block.
+inline bool gc_is_heap_object(const void *obj) {
+  if (!obj) {
+    return false;
+  }
+  return is_valid_block((const char *)obj - GC_HEADER_SIZE);
+}
+
 // ---------------------------------------------------------------------------
 // Root registration
 // ---------------------------------------------------------------------------
@@ -114,6 +132,14 @@ void gc_register_root(SCM **ptr, const char *name);
 // Set the high-water mark for conservative C stack scanning.
 // Call this from main() with the address of a local variable.
 void gc_set_stack_top(void *marker);
+
+// The symbol intern table keeps symbols alive independently of whether any
+// Scheme object refers to them. It is reported to the collector explicitly
+// rather than through gc_register_root(), because that registry marks only the
+// single object at *ptr and stores a raw array address that would go stale
+// when the table is resized.
+void gc_set_symbol_intern(void *table, size_t capacity);
+void gc_set_small_int_cache(void *table, size_t count);
 
 // Initialise the GC subsystem (mmap initial heap, set threshold).
 void gc_init();

@@ -1,16 +1,33 @@
 ;; Full TeXmacs module loading driver.
 ;; Extends kernel + utils to cover ALL remaining progs/ modules.
 
-(set! %load-path (cons "/Users/pikachu/pr/texmacs/TeXmacs/progs" %load-path))
-(set! %load-path (cons "/Users/pikachu/pr/texmacs/TeXmacs/fonts" %load-path))
+;; --- TeXmacs source location -------------------------------------------
+;; The TeXmacs source tree is not vendored with pscm. Point TEXMACS_PATH at
+;; it (the directory containing progs/ and fonts/) to run these checks.
+;; Without it we SKIP rather than report a vacuous pass: these harnesses
+;; previously caught every load error and printed a success banner anyway,
+;; so e.g. load_all printed "ALL-LOADED" while all 703 files failed.
+(set! tm-root (getenv "TEXMACS_PATH"))
+(if (not tm-root)
+    (begin
+      (display "SKIP: TEXMACS_PATH is not set\n")
+      (exit 0)))
+(set! tm-progs (string-append tm-root "/progs"))
+(set! tm-fonts (string-append tm-root "/fonts"))
+(set! tm-pscm-tests (getenv "PSCM_TEXMACS_TEST_DIR"))
+(set! %load-path (cons tm-progs %load-path))
+(set! %load-path (cons tm-fonts %load-path))
 
-(define bp "/Users/pikachu/pr/texmacs/TeXmacs/progs/")
+(define bp (string-append tm-progs "/"))
 
+(define load-ok 0)
+(define load-fail 0)
 (define (try-load path)
   (display "Loading ") (display path) (newline)
   (catch #t
-    (lambda () (load path) (display "  OK") (newline))
+    (lambda () (load path) (set! load-ok (+ load-ok 1)) (display "  OK") (newline))
     (lambda (key . args)
+      (set! load-fail (+ load-fail 1))
       (display "  ERROR: ") (display key)
       (display " ") (display args) (newline))))
 
@@ -368,9 +385,17 @@
 (set! all-files (append all-files (list "version/version-tmfs.scm")))
 
 ;; Load kernel first (stubs + init chain)
-(load "/Users/pikachu/pr/pscm/test/module/texmacs/load_kernel.scm")
+(load (string-append tm-pscm-tests "/load_kernel.scm"))
 
 ;; Then try loading all remaining files
 (for-each (lambda (f) (try-load (string-append bp f))) all-files)
 
-(display "ALL-LOADED") (newline)
+;; Report the real numbers and fail when anything did not load. Printing a
+;; bare "ALL-LOADED" here (which ctest matched with PASS_REGULAR_EXPRESSION)
+;; meant this test reported success even when all 703 files failed to load.
+(display "ALL-LOADED ok=") (display load-ok)
+(display " failed=") (display load-fail) (newline)
+(if (> load-fail 0)
+    (begin
+      (display "FAILED: ") (display load-fail) (display " TeXmacs files did not load\n")
+      (exit 1)))

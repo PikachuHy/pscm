@@ -23,14 +23,28 @@ SCM *eval_dynamic_wind(SCM_Environment *env, SCM_List *l);
 // cond special form
 SCM *eval_cond(SCM_Environment *env, SCM_List *l, SCM **ast);
 
+// Called whenever a macro is defined, so the evaluator's non-macro cache can
+// be invalidated.
+void pscm_note_macro_defined();
+
 // case special form
 SCM *eval_case(SCM_Environment *env, SCM_List *l);
 
 // Procedure and function application (used by map and other special forms)
 SCM *apply_procedure(SCM_Environment *env, SCM_Procedure *proc, SCM_List *args);
+// Bind arguments without evaluating the body, so the evaluator can jump back
+// to the top of its loop and implement proper tail calls.
+bool bind_procedure_args(SCM_Environment *env, SCM_Procedure *proc, SCM_List *args,
+                         SCM_Environment **out_env, SCM_List **out_body);
 // Apply procedure with already-evaluated arguments (used by catch/throw handlers)
 SCM *apply_procedure_with_values(SCM_Environment *env, SCM_Procedure *proc, SCM_List *args);
 SCM *eval_with_func(SCM_Function *func, SCM_List *l);
+// Fixed-arity entry points, exposed so the evaluator can pass already-evaluated
+// arguments held in a short-lived stack array instead of building a list.
+SCM *eval_with_func_0(SCM_Function *func);
+SCM *eval_with_func_1(SCM_Function *func, SCM *arg1);
+SCM *eval_with_func_2(SCM_Function *func, SCM *arg1, SCM *arg2);
+SCM *eval_with_func_3(SCM_Function *func, SCM *arg1, SCM *arg2, SCM *arg3);
 
 // Macro expansion and definition
 SCM *expand_macro_call(SCM_Environment *env, SCM_Macro *macro, SCM_List *args, SCM *original_call);

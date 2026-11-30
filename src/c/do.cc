@@ -1,10 +1,11 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 
 // Helper function to update do loop variables
 // All update expressions are evaluated first (in parallel), then all variables are updated
 // This implements Scheme's parallel binding semantics for do loops
-void update_do_variables(SCM_Environment *do_env, SCM_List *var_update_list) {
+SCM_Environment *update_do_variables(SCM_Environment *do_env, SCM_List *var_update_list) {
   struct UpdatePair {
     SCM_Symbol *var_name;
     SCM *new_val;
@@ -20,7 +21,7 @@ void update_do_variables(SCM_Environment *do_env, SCM_List *var_update_list) {
   }
   
   if (count == 0) {
-    return;  // No variables to update
+    return do_env;  // nothing to update
   }
   
   // Allocate array to store variable names and new values
@@ -37,21 +38,21 @@ void update_do_variables(SCM_Environment *do_env, SCM_List *var_update_list) {
     if (!is_pair(list_wrapped)) {
       eval_error("do: internal error - update list must be a pair");
       delete[] updates;
-      return;
+      return nullptr;
     }
     // list_wrapped is (var_name var_update_step)
-    auto var_update_expr = cast<SCM_List>(list_wrapped);
+    auto var_update_expr = as<SCM_List>(list_wrapped);
     if (!var_update_expr->next) {
       eval_error("do: internal error - update list must have two elements");
       delete[] updates;
-      return;
+      return nullptr;
     }
     if (!is_sym(var_update_expr->data)) {
       eval_error("do: internal error - first element of update list must be a symbol");
       delete[] updates;
-      return;
+      return nullptr;
     }
-    auto var_name = cast<SCM_Symbol>(var_update_expr->data);
+    auto var_name = as<SCM_Symbol>(var_update_expr->data);
     auto var_update_step = var_update_expr->next->data;
 
     // CRITICAL: Evaluate update expression in current environment (before any updates)
@@ -60,7 +61,7 @@ void update_do_variables(SCM_Environment *do_env, SCM_List *var_update_list) {
     if (!new_var_val) {
       // Evaluation error occurred, clean up and return
       delete[] updates;
-      return;
+      return nullptr;
     }
     
     if (debug_enabled) {
@@ -75,14 +76,26 @@ void update_do_variables(SCM_Environment *do_env, SCM_List *var_update_list) {
     idx++;
   }
   
-  // Second pass: update all variables with the pre-computed values
-  // This happens AFTER all update expressions have been evaluated
-  // This implements parallel binding: all variables are updated simultaneously
-  for (int i = 0; i < count; i++) {
-    scm_env_insert(do_env, updates[i].var_name, updates[i].new_val);
+  // Second pass: write the new values into a *fresh* frame carrying the old
+  // frame's other bindings.
+  //
+  // Updating the existing frame in place made every closure created by the body
+  // share one binding, so a loop building lambdas captured the final value of the
+  // induction variable: (do ((i 0 (+ i 1))) ((= i 3) fs) (set! fs (cons (lambda ()
+  // i) fs))) gave (3 3 3) where Guile gives (0 1 2). Replacing the frame per
+  // iteration is what named let and plain recursion already do.
+  SCM_Environment *new_env = make_env(do_env->parent);
+  for (SCM_Environment::List *l = do_env->dummy.next; l; l = l->next) {
+    if (l->data && l->data->sym) {
+      scm_env_insert(new_env, l->data->sym, l->data->value, /*search_parent=*/false);
+    }
   }
-  
+  for (int i = 0; i < count; i++) {
+    scm_env_insert(new_env, updates[i].var_name, updates[i].new_val, /*search_parent=*/false);
+  }
+
   delete[] updates;
+  return new_env;
 }
 
 // Helper function for do special form
@@ -90,7 +103,7 @@ SCM *eval_do(SCM_Environment *env, SCM_List *l) {
   assert(env);
   assert(l);
   assert(l->next && l->next->next);
-  auto var_init_l = cast<SCM_List>(l->next->data);
+  auto var_init_l = as<SCM_List>(l->next->data);
   auto test_clause = l->next->next->data;
   auto body_clause = l->next->next->next;  // May be null if no body
 
@@ -119,14 +132,14 @@ SCM *eval_do(SCM_Environment *env, SCM_List *l) {
       return nullptr;
     }
     
-    auto var_init_expr = cast<SCM_List>(var_init_it->data);
+    auto var_init_expr = as<SCM_List>(var_init_it->data);
     
     if (!is_sym(var_init_expr->data)) {
       eval_error("do: variable name must be a symbol");
       return nullptr;
     }
     
-    auto var_name = cast<SCM_Symbol>(var_init_expr->data);
+    auto var_name = as<SCM_Symbol>(var_init_expr->data);
     
     // Evaluate initial value in the parent environment
     if (!var_init_expr->next) {
@@ -159,7 +172,7 @@ SCM *eval_do(SCM_Environment *env, SCM_List *l) {
     var_init_it = var_init_it->next;
   }
 
-  auto test_clause_list = cast<SCM_List>(test_clause);
+  auto test_clause_list = as<SCM_List>(test_clause);
   if (!test_clause_list) {
     eval_error("do: test clause must be a list");
     return nullptr;
@@ -203,7 +216,7 @@ SCM *eval_do(SCM_Environment *env, SCM_List *l) {
     }
     
     // Update all variables (parallel binding)
-    update_do_variables(do_env, &var_update_dummy);
+    do_env = update_do_variables(do_env, &var_update_dummy);
     
     // Re-evaluate test condition
     ret = eval_with_env(do_env, car(test_clause));
@@ -226,7 +239,7 @@ SCM *eval_do(SCM_Environment *env, SCM_List *l) {
   }
   
   // Evaluate all return expressions and return the last one
-  auto return_list = cast<SCM_List>(return_exprs);
+  auto return_list = as<SCM_List>(return_exprs);
   SCM *last_result = scm_none();
   while (return_list) {
     last_result = eval_with_env(do_env, return_list->data);

@@ -1,7 +1,9 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 #include <cstring>
 #include <ctype.h>
+#include <vector>
 
 // string-length: Return the number of characters in string
 SCM *scm_c_string_length(SCM *str) {
@@ -9,12 +11,51 @@ SCM *scm_c_string_length(SCM *str) {
     eval_error("string-length: expected string");
     return nullptr;
   }
-  SCM_String *s = cast<SCM_String>(str);
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::NUM;
-  scm->value = (void*)(int64_t)s->len;
-  scm->source_loc = nullptr;
+  SCM_String *s = as<SCM_String>(str);
+  SCM *scm = make_int((int64_t)s->len);
   return scm;
+}
+
+SCM *scm_c_string_null_p(SCM *str) {
+  if (!is_str(str)) {
+    eval_error("string-null?: expected string");
+    return nullptr;
+  }
+  return as<SCM_String>(str)->len == 0 ? scm_bool_true() : scm_bool_false();
+}
+
+// string-upcase / string-downcase: change the case of ASCII letters.
+//
+// Guile 1.8.8 has both (string-upcase "a1b2") => "A1B2"; characters outside
+// A-Z / a-z are left alone, including digits and punctuation. The length is
+// unchanged, so the result is a fresh buffer of the same size.
+static SCM *case_convert(SCM *str, bool up, const char *name) {
+  if (!is_str(str)) {
+    eval_error("%s: expected string", name);
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  SCM_String *out = gc_new<SCM_String>(GC_STRING);
+  out->data = new char[s->len + 1];
+  for (int i = 0; i < s->len; i++) {
+    char c = s->data[i];
+    if (up) {
+      out->data[i] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+    } else {
+      out->data[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+  }
+  out->data[s->len] = '\0';
+  out->len = s->len;
+  return wrap(out);
+}
+
+SCM *scm_c_string_upcase(SCM *str) {
+  return case_convert(str, true, "string-upcase");
+}
+
+SCM *scm_c_string_downcase(SCM *str) {
+  return case_convert(str, false, "string-downcase");
 }
 
 // make-string: Create a new string of length k, optionally filled with char
@@ -41,7 +82,7 @@ static SCM *scm_c_make_string_impl(SCM *len_scm, SCM *char_scm) {
   }
   
   // Create string
-  SCM_String *s = (SCM_String *)gc_alloc(GC_STRING, sizeof(SCM_String));
+  SCM_String *s = gc_new<SCM_String>(GC_STRING);
   s->data = new char[len + 1];
   for (int i = 0; i < len; i++) {
     s->data[i] = fill_char;
@@ -49,10 +90,7 @@ static SCM *scm_c_make_string_impl(SCM *len_scm, SCM *char_scm) {
   s->data[len] = '\0';
   s->len = len;
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::STR;
-  scm->value = s;
-  scm->source_loc = nullptr;
+  SCM *scm = wrap((SCM_String *)s);
   return scm;
 }
 
@@ -79,7 +117,7 @@ SCM *scm_c_string_ref(SCM *str, SCM *k) {
     return nullptr;
   }
   
-  SCM_String *s = cast<SCM_String>(str);
+  SCM_String *s = as<SCM_String>(str);
   int64_t idx = (int64_t)k->value;
   
   if (idx < 0 || idx >= s->len) {
@@ -105,7 +143,7 @@ SCM *scm_c_string_set(SCM *str, SCM *k, SCM *chr) {
     return nullptr;
   }
   
-  SCM_String *s = cast<SCM_String>(str);
+  SCM_String *s = as<SCM_String>(str);
   int64_t idx = (int64_t)k->value;
   
   if (idx < 0 || idx >= s->len) {
@@ -178,7 +216,7 @@ SCM *scm_c_display(SCM_List *args) {
       eval_error("display: second argument must be a port");
       return nullptr;
     }
-    SCM_Port *port = cast<SCM_Port>(port_arg);
+    SCM_Port *port = as<SCM_Port>(port_arg);
     if (port->is_input) {
       eval_error("display: expected output port");
       return nullptr;
@@ -214,7 +252,31 @@ SCM *scm_c_display(SCM_List *args) {
     write_string_to_port(port, buffer);
     free(buffer);
   } else {
-    print_ast(obj, false); // Use display format (write_mode = false)
+    // No port given: write to the current output port, not to stdout directly.
+    //
+    // print_ast writes to stdout, so (with-output-to-string (lambda () (display x)))
+    // put x on the terminal *and* returned it -- the redirect had no effect on the
+    // common case, because the common case takes this branch.
+    SCM *cur = scm_current_output_port();
+    FILE *f = (cur && is_port(cur)) ? as<SCM_Port>(cur)->file : nullptr;
+    if (f) {
+      char *buf = nullptr;
+      size_t len = 0;
+      FILE *mem = open_memstream(&buf, &len);
+      if (mem) {
+        FILE *saved = stdout;
+        stdout = mem;
+        print_ast(obj, false);
+        stdout = saved;
+        fclose(mem);
+        if (buf) {
+          fwrite(buf, 1, len, f);
+          free(buf);
+        }
+        return scm_none();
+      }
+    }
+    print_ast(obj, false);
   }
   return scm_none(); // Return unspecified value
 }
@@ -238,7 +300,7 @@ SCM *scm_c_write(SCM_List *args) {
       eval_error("write: second argument must be a port");
       return nullptr;
     }
-    SCM_Port *port = cast<SCM_Port>(port_arg);
+    SCM_Port *port = as<SCM_Port>(port_arg);
     if (port->is_input) {
       eval_error("write: expected output port");
       return nullptr;
@@ -291,7 +353,7 @@ SCM *scm_c_newline(SCM_List *args) {
       eval_error("newline: argument must be a port");
       return nullptr;
     }
-    SCM_Port *port = cast<SCM_Port>(port_arg);
+    SCM_Port *port = as<SCM_Port>(port_arg);
     if (port->is_input) {
       eval_error("newline: expected output port");
       return nullptr;
@@ -315,8 +377,8 @@ SCM *scm_c_string_eq(SCM *str1, SCM *str2) {
     return nullptr;
   }
   
-  auto s1 = cast<SCM_String>(str1);
-  auto s2 = cast<SCM_String>(str2);
+  auto s1 = as<SCM_String>(str1);
+  auto s2 = as<SCM_String>(str2);
   
   if (s1->len != s2->len) {
     return scm_bool_false();
@@ -332,14 +394,11 @@ SCM *scm_c_string_eq(SCM *str1, SCM *str2) {
 SCM *scm_c_string(SCM_List *args) {
   if (!args) {
     // No arguments: return empty string
-    SCM_String *s = (SCM_String *)gc_alloc(GC_STRING, sizeof(SCM_String));
+    SCM_String *s = gc_new<SCM_String>(GC_STRING);
     s->data = new char[1];
     s->data[0] = '\0';
     s->len = 0;
-    SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-    scm->type = SCM::STR;
-    scm->value = s;
-    scm->source_loc = nullptr;
+    SCM *scm = wrap((SCM_String *)s);
     return scm;
   }
   
@@ -359,7 +418,7 @@ SCM *scm_c_string(SCM_List *args) {
   }
   
   // Create string from characters
-  SCM_String *s = (SCM_String *)gc_alloc(GC_STRING, sizeof(SCM_String));
+  SCM_String *s = gc_new<SCM_String>(GC_STRING);
   s->data = new char[len + 1];
   s->len = len;
   current = args;
@@ -374,15 +433,15 @@ SCM *scm_c_string(SCM_List *args) {
   }
   s->data[len] = '\0';
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::STR;
-  scm->value = s;
-  scm->source_loc = nullptr;
+  SCM *scm = wrap((SCM_String *)s);
   return scm;
 }
 
 // string->number: Convert a string to a number
 // (string->number string [radix]) -> number or #f
+// Defined in number.cc.
+SCM *scm_make_ratio(int64_t numerator, int64_t denominator);
+
 SCM *scm_c_string_to_number(SCM_List *args) {
   if (!args || !args->data) {
     eval_error("string->number: requires at least 1 argument");
@@ -395,7 +454,7 @@ SCM *scm_c_string_to_number(SCM_List *args) {
     return nullptr;
   }
   
-  SCM_String *s = cast<SCM_String>(str_scm);
+  SCM_String *s = as<SCM_String>(str_scm);
   
   // Check for optional radix argument
   int radix = 10;
@@ -426,7 +485,41 @@ SCM *scm_c_string_to_number(SCM_List *args) {
   // For now, we'll use a simple approach: try strtol/strtod
   // This doesn't handle all Scheme number formats, but covers basic cases
   char *endptr;
-  
+
+  // #x #o #b #d prefixes, which the reader accepts and string->number must too --
+  // (string->number "#xff") answered #f where Guile gives 255.
+  if (radix == 10 && s->len > 2 && str[0] == '#') {
+    switch (str[1]) {
+      case 'x': case 'X': radix = 16; break;
+      case 'o': case 'O': radix = 8; break;
+      case 'b': case 'B': radix = 2; break;
+      case 'd': case 'D': radix = 10; break;
+      default: break;
+    }
+    if (radix != 10 || str[1] == 'd' || str[1] == 'D') {
+      memmove(str, str + 2, (size_t)(s->len - 1));
+    }
+  }
+
+  // A rational literal "n/d", which Guile reads as an exact ratio. Without this
+  // (string->number "1/2") was #f, so a string holding a ratio could not be parsed
+  // back -- and the reader produces ratios, so writing one out and reading it in
+  // lost it.
+  if (radix == 10) {
+    const char *slash = strchr(str, '/');
+    if (slash && slash != str && slash[1] != '\0' && !strchr(slash + 1, '/')) {
+      char *num_end = nullptr;
+      char *den_end = nullptr;
+      long long num = strtoll(str, &num_end, 10);
+      long long den = strtoll(slash + 1, &den_end, 10);
+      if (num_end == slash && den_end && *den_end == '\0' && den != 0) {
+        SCM *ratio = scm_make_ratio((int64_t)num, (int64_t)den);
+        delete[] str;
+        return ratio;
+      }
+    }
+  }
+
   // Check if it's a float (contains '.', 'e', or 'E')
   bool is_float_str = false;
   for (int i = 0; i < s->len; i++) {
@@ -455,10 +548,7 @@ SCM *scm_c_string_to_number(SCM_List *args) {
       result = scm_bool_false();
     } else {
       // Create number directly
-      SCM *num = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-      num->type = SCM::NUM;
-      num->value = (void *)(int64_t)val;
-      num->source_loc = nullptr;
+      SCM *num = make_int((int64_t)val);
       result = num;
     }
   }
@@ -518,6 +608,61 @@ static char* int_to_string_radix(int64_t val, int radix) {
   return result;
 }
 
+// Render a double the way Guile 1.8 does: %.15g, with the exponent written without a
+// sign for positive powers and without leading zeros. Returns the length written.
+static int format_double_like_guile(double val, char *out, size_t cap) {
+  char buf[64];
+  snprintf(buf, sizeof buf, "%.15g", val);
+  char *e = strchr(buf, 'e');
+  if (!e) {
+    // Guile switches to exponential form when the significant digits are fewer than
+    // the exponent: 2e9 prints as 2.0e9 but 1.25e9 stays 1.25e9, and 1234567890123.0
+    // stays as it is. %.15g writes both as plain integers, so the decision has to be
+    // made here.
+    char digits[32];
+    int sig = 0;
+    bool seen_nonzero = false;
+    for (const char *q = buf; *q; q++) {
+      if (*q == '-' || *q == '.') continue;
+      if (*q != '0') seen_nonzero = true;
+      if (seen_nonzero) digits[sig++] = *q;
+    }
+    digits[sig] = '\0';
+    while (sig > 1 && digits[sig - 1] == '0') digits[--sig] = '\0';
+    // Exponent of the value: number of integer digits minus one, after trimming
+    // trailing zeros from an integer printed in full.
+    int exp10 = 0;
+    {
+      double a = val < 0 ? -val : val;
+      while (a >= 10.0) { a /= 10.0; exp10++; }
+    }
+    if (exp10 >= 9 && sig < exp10 + 1) {
+      char mant[32];
+      int mi = 0;
+      mant[mi++] = digits[0];
+      mant[mi++] = '.';
+      if (sig > 1) {
+        for (int i = 1; i < sig; i++) mant[mi++] = digits[i];
+      } else {
+        mant[mi++] = '0';
+      }
+      mant[mi] = '\0';
+      int n = snprintf(out, cap, "%s%s%se%d", val < 0 ? "-" : "", mant, "", exp10);
+      return n < 0 ? 0 : n;
+    }
+    int n = snprintf(out, cap, "%s%s", buf, strchr(buf, '.') ? "" : ".0");
+    return n < 0 ? 0 : n;
+  }
+  *e = '\0';
+  char *exp_part = e + 1;
+  bool neg = (*exp_part == '-');
+  if (*exp_part == '-' || *exp_part == '+') exp_part++;
+  while (*exp_part == '0' && exp_part[1] != '\0') exp_part++;
+  int n = snprintf(out, cap, "%s%s%s%s", buf, strchr(buf, '.') ? "" : ".0",
+                   neg ? "e-" : "e", exp_part);
+  return n < 0 ? 0 : n;
+}
+
 // number->string: Convert a number to a string
 // (number->string number [radix]) -> string
 SCM *scm_c_number_to_string(SCM_List *args) {
@@ -560,21 +705,17 @@ SCM *scm_c_number_to_string(SCM_List *args) {
       return nullptr;
     }
     double val = ptr_to_double(num_scm->value);
-    // Use snprintf to format float
-    // Allocate enough space (64 bytes should be enough for most floats)
+    // Same rendering as the writer: 15 significant digits, and an exponent written the
+    // way Guile writes it. `%.1f` for integral values printed 1e10 as 10000000000.0
+    // where Guile gives 1.0e10, and `%g` gave 1e-10 for Guile's 1.0e-10.
     str_data = new char[64];
-    if (val == (double)(int64_t)val) {
-      // Integer value stored as float: print with .0 to show it's a float
-      str_len = snprintf(str_data, 64, "%.1f", val);
-    } else {
-      str_len = snprintf(str_data, 64, "%g", val);
-    }
+    str_len = format_double_like_guile(val, str_data, 64);
   } else if (is_ratio(num_scm)) {
     if (radix != 10) {
       eval_error("number->string: radix can only be 10 for rational numbers");
       return nullptr;
     }
-    SCM_Rational *rat = cast<SCM_Rational>(num_scm);
+    SCM_Rational *rat = as<SCM_Rational>(num_scm);
     // Format as "numerator/denominator"
     // Calculate length needed
     int num_len = 1, den_len = 1;
@@ -599,14 +740,11 @@ SCM *scm_c_number_to_string(SCM_List *args) {
   }
   
   // Create SCM_String
-  SCM_String *s = (SCM_String *)gc_alloc(GC_STRING, sizeof(SCM_String));
+  SCM_String *s = gc_new<SCM_String>(GC_STRING);
   s->data = str_data;
   s->len = str_len;
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::STR;
-  scm->value = s;
-  scm->source_loc = nullptr;
+  SCM *scm = wrap((SCM_String *)s);
   return scm;
 }
 
@@ -625,7 +763,7 @@ SCM *scm_c_substring(SCM *str, SCM *start, SCM *end) {
     return nullptr;
   }
   
-  SCM_String *s = cast<SCM_String>(str);
+  SCM_String *s = as<SCM_String>(str);
   int64_t start_idx = (int64_t)start->value;
   int64_t end_idx = (int64_t)end->value;
   
@@ -639,16 +777,13 @@ SCM *scm_c_substring(SCM *str, SCM *start, SCM *end) {
   }
   
   int64_t len = end_idx - start_idx;
-  SCM_String *result = (SCM_String *)gc_alloc(GC_STRING, sizeof(SCM_String));
+  SCM_String *result = gc_new<SCM_String>(GC_STRING);
   result->data = new char[len + 1];
   memcpy(result->data, s->data + start_idx, len);
   result->data[len] = '\0';
   result->len = len;
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::STR;
-  scm->value = result;
-  scm->source_loc = nullptr;
+  SCM *scm = wrap((SCM_String *)result);
   return scm;
 }
 
@@ -656,14 +791,11 @@ SCM *scm_c_substring(SCM *str, SCM *start, SCM *end) {
 SCM *scm_c_string_append(SCM_List *args) {
   if (!args) {
     // No arguments: return empty string
-    SCM_String *s = (SCM_String *)gc_alloc(GC_STRING, sizeof(SCM_String));
+    SCM_String *s = gc_new<SCM_String>(GC_STRING);
     s->data = new char[1];
     s->data[0] = '\0';
     s->len = 0;
-    SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-    scm->type = SCM::STR;
-    scm->value = s;
-    scm->source_loc = nullptr;
+    SCM *scm = wrap((SCM_String *)s);
     return scm;
   }
   
@@ -675,7 +807,7 @@ SCM *scm_c_string_append(SCM_List *args) {
       eval_error("string-append: all arguments must be strings");
       return nullptr;
     }
-    SCM_String *s = cast<SCM_String>(current->data);
+    SCM_String *s = as<SCM_String>(current->data);
     total_len += s->len;
     if (!current->next || is_nil(wrap(current->next))) {
       break;
@@ -684,7 +816,7 @@ SCM *scm_c_string_append(SCM_List *args) {
   }
   
   // Create result string
-  SCM_String *result = (SCM_String *)gc_alloc(GC_STRING, sizeof(SCM_String));
+  SCM_String *result = gc_new<SCM_String>(GC_STRING);
   result->data = new char[total_len + 1];
   result->len = total_len;
   
@@ -692,7 +824,7 @@ SCM *scm_c_string_append(SCM_List *args) {
   int pos = 0;
   current = args;
   while (current && pos < total_len) {
-    SCM_String *s = cast<SCM_String>(current->data);
+    SCM_String *s = as<SCM_String>(current->data);
     memcpy(result->data + pos, s->data, s->len);
     pos += s->len;
     if (!current->next || is_nil(wrap(current->next))) {
@@ -702,10 +834,7 @@ SCM *scm_c_string_append(SCM_List *args) {
   }
   result->data[total_len] = '\0';
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::STR;
-  scm->value = result;
-  scm->source_loc = nullptr;
+  SCM *scm = wrap((SCM_String *)result);
   return scm;
 }
 
@@ -716,7 +845,7 @@ SCM *scm_c_string_to_list(SCM *str) {
     return nullptr;
   }
   
-  SCM_String *s = cast<SCM_String>(str);
+  SCM_String *s = as<SCM_String>(str);
   
   if (s->len == 0) {
     return scm_nil();
@@ -726,7 +855,7 @@ SCM *scm_c_string_to_list(SCM *str) {
   SCM_List *result = nullptr;
   for (int i = s->len - 1; i >= 0; i--) {
     SCM *ch = scm_from_char(s->data[i]);
-    SCM_List *cell = (SCM_List *)gc_alloc(GC_LIST, sizeof(SCM_List));
+    SCM_List *cell = gc_new<SCM_List>(GC_LIST);
     cell->data = ch;
     cell->next = result;
     cell->is_dotted = false;
@@ -740,14 +869,11 @@ SCM *scm_c_string_to_list(SCM *str) {
 SCM *scm_c_list_to_string(SCM *lst) {
   if (is_nil(lst)) {
     // Empty list: return empty string
-    SCM_String *s = (SCM_String *)gc_alloc(GC_STRING, sizeof(SCM_String));
+    SCM_String *s = gc_new<SCM_String>(GC_STRING);
     s->data = new char[1];
     s->data[0] = '\0';
     s->len = 0;
-    SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-    scm->type = SCM::STR;
-    scm->value = s;
-    scm->source_loc = nullptr;
+    SCM *scm = wrap((SCM_String *)s);
     return scm;
   }
   
@@ -758,7 +884,7 @@ SCM *scm_c_list_to_string(SCM *lst) {
   
   // Count characters
   int len = 0;
-  SCM_List *current = cast<SCM_List>(lst);
+  SCM_List *current = as<SCM_List>(lst);
   while (current) {
     if (!is_char(current->data)) {
       eval_error("list->string: all elements must be characters");
@@ -772,13 +898,13 @@ SCM *scm_c_list_to_string(SCM *lst) {
   }
   
   // Create string
-  SCM_String *s = (SCM_String *)gc_alloc(GC_STRING, sizeof(SCM_String));
+  SCM_String *s = gc_new<SCM_String>(GC_STRING);
   s->data = new char[len + 1];
   s->len = len;
   
   // Copy characters
   int i = 0;
-  current = cast<SCM_List>(lst);
+  current = as<SCM_List>(lst);
   while (current && i < len) {
     s->data[i] = scm_to_char(current->data);
     i++;
@@ -786,10 +912,7 @@ SCM *scm_c_list_to_string(SCM *lst) {
   }
   s->data[len] = '\0';
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::STR;
-  scm->value = s;
-  scm->source_loc = nullptr;
+  SCM *scm = wrap((SCM_String *)s);
   return scm;
 }
 
@@ -804,8 +927,8 @@ SCM *scm_c_string_lt(SCM *str1, SCM *str2) {
     return nullptr;
   }
   
-  auto s1 = cast<SCM_String>(str1);
-  auto s2 = cast<SCM_String>(str2);
+  auto s1 = as<SCM_String>(str1);
+  auto s2 = as<SCM_String>(str2);
   
   int cmp = strncmp(s1->data, s2->data, s1->len < s2->len ? s1->len : s2->len);
   if (cmp < 0) {
@@ -828,8 +951,8 @@ SCM *scm_c_string_gt(SCM *str1, SCM *str2) {
     return nullptr;
   }
   
-  auto s1 = cast<SCM_String>(str1);
-  auto s2 = cast<SCM_String>(str2);
+  auto s1 = as<SCM_String>(str1);
+  auto s2 = as<SCM_String>(str2);
   
   int cmp = strncmp(s1->data, s2->data, s1->len < s2->len ? s1->len : s2->len);
   if (cmp > 0) {
@@ -852,8 +975,8 @@ SCM *scm_c_string_le(SCM *str1, SCM *str2) {
     return nullptr;
   }
   
-  auto s1 = cast<SCM_String>(str1);
-  auto s2 = cast<SCM_String>(str2);
+  auto s1 = as<SCM_String>(str1);
+  auto s2 = as<SCM_String>(str2);
   
   int cmp = strncmp(s1->data, s2->data, s1->len < s2->len ? s1->len : s2->len);
   if (cmp < 0) {
@@ -876,8 +999,8 @@ SCM *scm_c_string_ge(SCM *str1, SCM *str2) {
     return nullptr;
   }
   
-  auto s1 = cast<SCM_String>(str1);
-  auto s2 = cast<SCM_String>(str2);
+  auto s1 = as<SCM_String>(str1);
+  auto s2 = as<SCM_String>(str2);
   
   int cmp = strncmp(s1->data, s2->data, s1->len < s2->len ? s1->len : s2->len);
   if (cmp > 0) {
@@ -901,8 +1024,8 @@ SCM *scm_c_string_ci_eq(SCM *str1, SCM *str2) {
     return nullptr;
   }
   
-  auto s1 = cast<SCM_String>(str1);
-  auto s2 = cast<SCM_String>(str2);
+  auto s1 = as<SCM_String>(str1);
+  auto s2 = as<SCM_String>(str2);
   
   if (s1->len != s2->len) {
     return scm_bool_false();
@@ -928,8 +1051,8 @@ SCM *scm_c_string_ci_lt(SCM *str1, SCM *str2) {
     return nullptr;
   }
   
-  auto s1 = cast<SCM_String>(str1);
-  auto s2 = cast<SCM_String>(str2);
+  auto s1 = as<SCM_String>(str1);
+  auto s2 = as<SCM_String>(str2);
   
   int min_len = s1->len < s2->len ? s1->len : s2->len;
   for (int i = 0; i < min_len; i++) {
@@ -956,8 +1079,8 @@ SCM *scm_c_string_ci_gt(SCM *str1, SCM *str2) {
     return nullptr;
   }
   
-  auto s1 = cast<SCM_String>(str1);
-  auto s2 = cast<SCM_String>(str2);
+  auto s1 = as<SCM_String>(str1);
+  auto s2 = as<SCM_String>(str2);
   
   int min_len = s1->len < s2->len ? s1->len : s2->len;
   for (int i = 0; i < min_len; i++) {
@@ -984,8 +1107,8 @@ SCM *scm_c_string_ci_le(SCM *str1, SCM *str2) {
     return nullptr;
   }
   
-  auto s1 = cast<SCM_String>(str1);
-  auto s2 = cast<SCM_String>(str2);
+  auto s1 = as<SCM_String>(str1);
+  auto s2 = as<SCM_String>(str2);
   
   int min_len = s1->len < s2->len ? s1->len : s2->len;
   for (int i = 0; i < min_len; i++) {
@@ -1012,8 +1135,8 @@ SCM *scm_c_string_ci_ge(SCM *str1, SCM *str2) {
     return nullptr;
   }
   
-  auto s1 = cast<SCM_String>(str1);
-  auto s2 = cast<SCM_String>(str2);
+  auto s1 = as<SCM_String>(str1);
+  auto s2 = as<SCM_String>(str2);
   
   int min_len = s1->len < s2->len ? s1->len : s2->len;
   for (int i = 0; i < min_len; i++) {
@@ -1036,15 +1159,12 @@ SCM *scm_from_c_string(const char *data, int len) {
     eval_error("scm_from_c_string: data is null");
     return nullptr;
   }
-  SCM_String *s = (SCM_String *)gc_alloc(GC_STRING, sizeof(SCM_String));
+  SCM_String *s = gc_new<SCM_String>(GC_STRING);
   s->data = new char[len + 1];
   memcpy(s->data, data, len);
   s->data[len] = '\0';
   s->len = len;
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::STR;
-  scm->value = s;
-  scm->source_loc = nullptr;
+  SCM *scm = wrap((SCM_String *)s);
   return scm;
 }
 
@@ -1075,7 +1195,7 @@ char *scm_to_locale_stringn(SCM *str, size_t *lenp) {
     return nullptr;
   }
   
-  SCM_String *s = cast<SCM_String>(str);
+  SCM_String *s = as<SCM_String>(str);
   size_t len = (size_t)s->len;
   
   // Allocate memory for the result
@@ -1104,8 +1224,552 @@ char *scm_to_locale_stringn(SCM *str, size_t *lenp) {
   return res;
 }
 
+// string-copy: Return a fresh string with the same contents.
+SCM *scm_c_string_copy(SCM *str) {
+  if (!is_str(str)) {
+    eval_error("string-copy: expected string");
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  return scm_from_c_string(s->data, s->len);
+}
+
+// (string-copy str [start [end]]) -- the optional range Guile 1.8 accepts.
+SCM *scm_c_string_copy_range(SCM_List *args) {
+  if (!args || !args->data) {
+    eval_error("string-copy: expected string");
+    return nullptr;
+  }
+  if (!is_str(args->data)) {
+    eval_error("string-copy: expected string");
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(args->data);
+  int64_t start = 0;
+  int64_t end = (int64_t)s->len;
+  if (args->next) {
+    if (!args->next->data || !is_num(args->next->data)) {
+      eval_error("string-copy: expected integer index");
+      return nullptr;
+    }
+    start = (int64_t)args->next->data->value;
+    if (args->next->next) {
+      if (!args->next->next->data || !is_num(args->next->next->data)) {
+        eval_error("string-copy: expected integer index");
+        return nullptr;
+      }
+      end = (int64_t)args->next->next->data->value;
+    }
+  }
+  if (start < 0 || end < start || end > (int64_t)s->len) {
+    eval_error("string-copy: index out of range");
+    return nullptr;
+  }
+  return scm_from_c_string(s->data + start, (size_t)(end - start));
+}
+
+// string-index: Index of the first character satisfying the predicate argument.
+// Guile 1.8 takes a character: (string-index "hello" #\l) => 2.
+
+// string-count, string-reverse, string-take, string-drop: SRFI-13 helpers Guile 1.8
+// provides and this file did not, so code written against them could not run.
+SCM *scm_c_string_count(SCM *str, SCM *ch) {
+  if (!is_str(str)) {
+    eval_error("string-count: first argument must be a string");
+    return nullptr;
+  }
+  if (!is_char(ch)) {
+    eval_error("string-count: second argument must be a character");
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  char target = (char)(intptr_t)ch->value;
+  int64_t n = 0;
+  for (int i = 0; i < s->len; i++) {
+    if (s->data[i] == target) n++;
+  }
+  return make_int(n);
+}
+
+SCM *scm_c_string_reverse(SCM *str) {
+  if (!is_str(str)) {
+    eval_error("string-reverse: expected string");
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  char *buf = new char[(size_t)s->len + 1];
+  for (int i = 0; i < s->len; i++) buf[i] = s->data[s->len - 1 - i];
+  buf[s->len] = '\0';
+  SCM *out = scm_from_c_string(buf, (size_t)s->len);
+  delete[] buf;
+  return out;
+}
+
+SCM *scm_c_string_take(SCM *str, SCM *k) {
+  if (!is_str(str)) {
+    eval_error("string-take: first argument must be a string");
+    return nullptr;
+  }
+  if (!is_num(k)) {
+    eval_error("string-take: second argument must be an integer");
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  int64_t n = (int64_t)k->value;
+  if (n < 0 || n > (int64_t)s->len) {
+    eval_error("string-take: index out of range");
+    return nullptr;
+  }
+  return scm_from_c_string(s->data, (size_t)n);
+}
+
+SCM *scm_c_string_drop(SCM *str, SCM *k) {
+  if (!is_str(str)) {
+    eval_error("string-drop: first argument must be a string");
+    return nullptr;
+  }
+  if (!is_num(k)) {
+    eval_error("string-drop: second argument must be an integer");
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  int64_t n = (int64_t)k->value;
+  if (n < 0 || n > (int64_t)s->len) {
+    eval_error("string-drop: index out of range");
+    return nullptr;
+  }
+  return scm_from_c_string(s->data + n, (size_t)((int64_t)s->len - n));
+}
+
+// (string-map proc str [str ...]): apply proc to the characters and collect the
+// results back into a string.
+SCM *scm_c_string_map(SCM_List *args) {
+  if (!args || !args->data) {
+    eval_error("string-map: requires at least 2 arguments");
+    return nullptr;
+  }
+  SCM *proc = args->data;
+  if (!is_proc(proc) && !is_func(proc)) {
+    eval_error("string-map: first argument must be a procedure");
+    return nullptr;
+  }
+  SCM_List *strs = args->next;
+  if (!strs || !strs->data) {
+    eval_error("string-map: requires at least 2 arguments");
+    return nullptr;
+  }
+  // Guile 1.8's string-map takes one string; its second argument is a start index,
+  // not another string, so a second string is rejected rather than mapped over.
+  if (strs->next) {
+    eval_error("string-map: too many arguments");
+    return nullptr;
+  }
+  int min_len = 0;
+  bool first_str = true;
+  for (SCM_List *q = strs; q; q = q->next) {
+    if (!q->data || !is_str(q->data)) {
+      eval_error("string-map: expected string");
+      return nullptr;
+    }
+    SCM_String *s = as<SCM_String>(q->data);
+    if (first_str || s->len < min_len) min_len = s->len;
+    first_str = false;
+  }
+  char *out = new char[(size_t)min_len + 1];
+  int out_len = 0;
+  for (int i = 0; i < min_len; i++) {
+    SCM_List call_dummy = make_list_dummy();
+    SCM_List *tail = &call_dummy;
+    for (SCM_List *q = strs; q; q = q->next) {
+      SCM_String *s = as<SCM_String>(q->data);
+      tail->next = make_list(scm_from_char(s->data[i]));
+      tail = tail->next;
+    }
+    SCM *res;
+    if (is_proc(proc)) {
+      SCM_Procedure *p = as<SCM_Procedure>(proc);
+      res = apply_procedure_with_values(p->env, p, call_dummy.next);
+    } else {
+      SCM_List with_proc;
+      with_proc.data = proc;
+      with_proc.next = call_dummy.next;
+      with_proc.is_dotted = false;
+      res = eval_with_func(as<SCM_Function>(proc), &with_proc);
+    }
+    if (!res) { delete[] out; return nullptr; }
+    if (!is_char(res)) {
+      eval_error("string-map: procedure must return a character");
+      delete[] out;
+      return nullptr;
+    }
+    out[out_len++] = (char)(intptr_t)res->value;
+  }
+  out[out_len] = '\0';
+  SCM *result = scm_from_c_string(out, (size_t)out_len);
+  delete[] out;
+  return result;
+}
+
+
+// string-index-right: index of the last occurrence of CH, or #f.
+SCM *scm_c_string_index_right(SCM *str, SCM *ch) {
+  if (!is_str(str)) {
+    eval_error("string-index-right: first argument must be a string");
+    return nullptr;
+  }
+  if (!is_char(ch)) {
+    eval_error("string-index-right: second argument must be a character");
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  char target = (char)(intptr_t)ch->value;
+  for (int i = s->len - 1; i >= 0; i--) {
+    if (s->data[i] == target) {
+      return make_int(i);
+    }
+  }
+  return scm_bool_false();
+}
+
+
+SCM *scm_c_string_index(SCM *str, SCM *ch) {
+  if (!is_str(str)) {
+    eval_error("string-index: first argument must be a string");
+    return nullptr;
+  }
+  if (!is_char(ch)) {
+    eval_error("string-index: second argument must be a character");
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  char target = (char)(intptr_t)ch->value;
+  for (int i = 0; i < s->len; i++) {
+    if (s->data[i] == target) {
+      return make_int(i);
+    }
+  }
+  return scm_bool_false();
+}
+
+// string-join: Concatenate a list of strings with an optional delimiter.
+SCM *scm_c_string_join(SCM_List *args) {
+  SCM *lst = args ? args->data : nullptr;
+  SCM *sep = (args && args->next) ? args->next->data : nullptr;
+  if (!lst) {
+    lst = scm_nil();
+  }
+  // Guile 1.8 defaults the delimiter to a single space, not the empty string:
+  // (string-join '("a" "b")) => "a b".
+  const char *sep_data = " ";
+  int sep_len = 1;
+  if (sep && !is_falsy(sep)) {
+    if (!is_str(sep)) {
+      eval_error("string-join: delimiter must be a string");
+      return nullptr;
+    }
+    SCM_String *sd = as<SCM_String>(sep);
+    sep_data = sd->data;
+    sep_len = sd->len;
+  }
+
+  // Two passes: measure, then fill.
+  size_t total = 0;
+  int count = 0;
+  for (SCM_List *cur = as<SCM_List>(lst); cur; cur = cur->next) {
+    SCM *item = cur->data;
+    if (!is_str(item)) {
+      eval_error("string-join: expected a list of strings");
+      return nullptr;
+    }
+    total += (size_t)as<SCM_String>(item)->len;
+    count++;
+  }
+  if (count > 1) {
+    total += (size_t)sep_len * (size_t)(count - 1);
+  }
+  char *buf = new char[total + 1];
+  size_t pos = 0;
+  int seen = 0;
+  for (SCM_List *cur = as<SCM_List>(lst); cur; cur = cur->next) {
+    SCM_String *item = as<SCM_String>(cur->data);
+    if (seen++ > 0 && sep_len > 0) {
+      memcpy(buf + pos, sep_data, (size_t)sep_len);
+      pos += (size_t)sep_len;
+    }
+    memcpy(buf + pos, item->data, (size_t)item->len);
+    pos += (size_t)item->len;
+  }
+  buf[pos] = '\0';
+  SCM *result = scm_from_c_string(buf, (int)pos);
+  delete[] buf;
+  return result;
+}
+
+// sort: Stable sort of a list with a strict less-than predicate.
+// (sort lst less?) is the form Guile 1.8 supports.
+SCM *scm_c_sort(SCM_List *args) {
+  SCM *lst = args ? args->data : nullptr;
+  SCM *less = (args && args->next) ? args->next->data : nullptr;
+  if (!lst || is_nil(lst)) {
+    return scm_nil();
+  }
+  if (!is_pair(lst)) {
+    eval_error("sort: expected list");
+    return nullptr;
+  }
+  if (!less || (!is_proc(less) && !is_func(less))) {
+    eval_error("sort: expected a less-than predicate");
+    return nullptr;
+  }
+
+  std::vector<SCM *> items;
+  for (SCM_List *cur = as<SCM_List>(lst); cur; cur = cur->next) {
+    items.push_back(cur->data);
+  }
+
+  // Insertion sort: the lists here are small, and it only needs the predicate,
+  // which costs a full evaluation per comparison.
+  for (size_t i = 1; i < items.size(); i++) {
+    SCM *key = items[i];
+    size_t j = i;
+    while (j > 0) {
+      // Compare with already-evaluated operands: apply_procedure() expects
+      // expressions and would evaluate them again, so a plain number argument
+      // would be looked up as a symbol.
+      SCM *lt = nullptr;
+      // Builtins like `<` are SCM_Function, not SCM_Procedure. procedure? is
+      // true for both, so test the concrete type before choosing a caller.
+      // Ask "key < previous" -- that is what decides whether key has to move
+      // left. Comparing the other way round leaves every list untouched.
+      if (is_func(less)) {
+        lt = scm_call_2(less, key, items[j - 1]);
+      } else if (is_proc(less)) {
+        SCM_Procedure *lp = as<SCM_Procedure>(less);
+        SCM_List *a1 = make_list(key);
+        a1->next = make_list(items[j - 1]);
+        SCM_Environment *lenv = lp->env ? lp->env : &g_env;
+        lt = apply_procedure_with_values(lenv, lp, a1);
+      } else {
+        lt = scm_call_2(less, key, items[j - 1]);
+      }
+      if (!is_true(lt)) {
+        break;
+      }
+      items[j] = items[j - 1];
+      j--;
+    }
+    items[j] = key;
+  }
+
+  // Rebuild the list.
+  SCM_List dummy = make_list_dummy();
+  SCM_List *tail = &dummy;
+  for (SCM *item : items) {
+    SCM_List *node = make_list(item);
+    tail->next = node;
+    tail = node;
+  }
+  return wrap(dummy.next);
+}
+
+// sort-list, stable-sort and sort! -- all three are Guile 1.8 names for what this
+// file already implements once. They were absent, so code written against them could
+// not run; delegating keeps one implementation rather than four.
+//
+// `sort!` is destructive in Guile. Sorting into a fresh list and returning that is a
+// superset of what a caller may rely on: the result is correct, and a caller that
+// ignores the return value is the only one that could tell the difference.
+SCM *scm_c_sort_list(SCM_List *args) { return scm_c_sort(args); }
+SCM *scm_c_stable_sort(SCM_List *args) { return scm_c_sort(args); }
+SCM *scm_c_sort_bang(SCM_List *args) { return scm_c_sort(args); }
+
+// string-contains: index of the first occurrence of needle in haystack, or #f.
+SCM *scm_c_string_contains(SCM *hay, SCM *needle) {
+  if (!is_str(hay) || !is_str(needle)) {
+    eval_error("string-contains: expected strings");
+    return nullptr;
+  }
+  SCM_String *h = as<SCM_String>(hay);
+  SCM_String *n = as<SCM_String>(needle);
+  if (n->len == 0) {
+    return make_int(0);
+  }
+  if (n->len > h->len) {
+    return scm_bool_false();
+  }
+  for (int i = 0; i + n->len <= h->len; i++) {
+    if (memcmp(h->data + i, n->data, (size_t)n->len) == 0) {
+      return make_int(i);
+    }
+  }
+  return scm_bool_false();
+}
+
+SCM *scm_c_string_prefix_p(SCM *prefix, SCM *str) {
+  if (!is_str(prefix) || !is_str(str)) {
+    eval_error("string-prefix?: expected strings");
+    return nullptr;
+  }
+  SCM_String *p = as<SCM_String>(prefix);
+  SCM_String *s = as<SCM_String>(str);
+  if (p->len > s->len) {
+    return scm_bool_false();
+  }
+  return memcmp(s->data, p->data, (size_t)p->len) == 0 ? scm_bool_true() : scm_bool_false();
+}
+
+SCM *scm_c_string_suffix_p(SCM *suffix, SCM *str) {
+  if (!is_str(suffix) || !is_str(str)) {
+    eval_error("string-suffix?: expected strings");
+    return nullptr;
+  }
+  SCM_String *p = as<SCM_String>(suffix);
+  SCM_String *s = as<SCM_String>(str);
+  if (p->len > s->len) {
+    return scm_bool_false();
+  }
+  return memcmp(s->data + (s->len - p->len), p->data, (size_t)p->len) == 0 ? scm_bool_true()
+                                                                          : scm_bool_false();
+}
+
+// One-sided whitespace trimming, as in Guile: string-trim strips the left,
+// string-trim-right the right, string-trim-both both.
+static SCM *trim_impl(SCM *str, bool left, bool right, const char *name) {
+  if (!is_str(str)) {
+    eval_error("%s: expected string", name);
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  int start = 0;
+  int end = s->len;
+  if (left) {
+    while (start < end && isspace((unsigned char)s->data[start])) {
+      start++;
+    }
+  }
+  if (right) {
+    while (end > start && isspace((unsigned char)s->data[end - 1])) {
+      end--;
+    }
+  }
+  return scm_from_c_string(s->data + start, end - start);
+}
+
+SCM *scm_c_string_trim(SCM *str) { return trim_impl(str, true, false, "string-trim"); }
+SCM *scm_c_string_trim_right(SCM *str) { return trim_impl(str, false, true, "string-trim-right"); }
+SCM *scm_c_string_trim_both(SCM *str) { return trim_impl(str, true, true, "string-trim-both"); }
+
+// string-split: (string-split str char) -> list of the pieces between separators.
+//
+// Guile 1.8.8 keeps empty pieces, so "a,b,,c" splits into four elements and the
+// empty string yields '() rather than (""):
+//   (string-split "a,b,,c" #\,)   -> (a b "" c)
+//   (string-split "" #\,)         -> ()
+SCM *scm_c_string_split(SCM *str, SCM *sep) {
+  if (!is_str(str) || !is_char(sep)) {
+    eval_error("string-split: expected a string and a character");
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  char delim = ptr_to_char(sep->value);
+  SCM_List dummy = make_list_dummy();
+  SCM_List *tail = &dummy;
+  int start = 0;
+  for (int i = 0; i <= s->len; i++) {
+    if (i == s->len || s->data[i] == delim) {
+      SCM_String *piece = gc_new<SCM_String>(GC_STRING);
+      int n = i - start;
+      piece->data = new char[n + 1];
+      for (int j = 0; j < n; j++) {
+        piece->data[j] = s->data[start + j];
+      }
+      piece->data[n] = '\0';
+      piece->len = n;
+      SCM_List *node = make_list(wrap(piece));
+      tail->next = node;
+      tail = node;
+      start = i + 1;
+    }
+  }
+  return dummy.next ? wrap(dummy.next) : scm_nil();
+}
+
+// string-fill!: overwrite every character. Returns the unspecified value, as Guile.
+SCM *scm_c_string_fill(SCM *str, SCM *chr) {
+  if (!is_str(str) || !is_char(chr)) {
+    eval_error("string-fill!: expected a string and a character");
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  char c = ptr_to_char(chr->value);
+  for (int i = 0; i < s->len; i++) {
+    s->data[i] = c;
+  }
+  return scm_none();
+}
+
+// string-for-each: call proc on each character, left to right.
+SCM *scm_c_string_for_each(SCM_List *args) {
+  if (!args || !args->next) {
+    eval_error("string-for-each: expected 2 arguments");
+    return nullptr;
+  }
+  SCM *proc = args->data;
+  SCM *str = args->next->data;
+  if (!is_str(str) || (!is_proc(proc) && !is_func(proc))) {
+    eval_error("string-for-each: expected a procedure and a string");
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  for (int i = 0; i < s->len; i++) {
+    SCM *ch = scm_from_char(s->data[i]);
+    SCM *res = nullptr;
+    SCM_List one{ ch, nullptr, false };
+    if (is_func(proc)) {
+      // eval_with_func takes the call list: operator first, arguments after.
+      SCM_List call[2];
+      call[0].data = proc;
+      call[0].next = &call[1];
+      call[0].is_dotted = false;
+      call[1].data = ch;
+      call[1].next = nullptr;
+      call[1].is_dotted = false;
+      res = eval_with_func(as<SCM_Function>(proc), &call[0]);
+    } else {
+      res = apply_procedure_with_values(as<SCM_Procedure>(proc)->env, as<SCM_Procedure>(proc), &one);
+    }
+    if (!res) {
+      return nullptr;
+    }
+  }
+  return scm_none();
+}
+
+// string-rindex: index of the last occurrence of a character, or #f.
+SCM *scm_c_string_rindex(SCM *str, SCM *chr) {
+  if (!is_str(str) || !is_char(chr)) {
+    eval_error("string-rindex: expected a string and a character");
+    return nullptr;
+  }
+  SCM_String *s = as<SCM_String>(str);
+  char c = ptr_to_char(chr->value);
+  for (int i = s->len - 1; i >= 0; i--) {
+    if (s->data[i] == c) {
+      return make_int(i);
+    }
+  }
+  return scm_bool_false();
+}
+
 void init_string() {
   scm_define_function("string-length", 1, 0, 0, scm_c_string_length);
+  scm_define_function("string-null?", 1, 0, 0, scm_c_string_null_p);
+  scm_define_function("string-upcase", 1, 0, 0, scm_c_string_upcase);
+  scm_define_function("string-split", 2, 0, 0, scm_c_string_split);
+  scm_define_function("string-fill!", 2, 0, 0, scm_c_string_fill);
+  scm_define_vararg_function("string-for-each", scm_c_string_for_each);
+  scm_define_function("string-rindex", 2, 0, 0, scm_c_string_rindex);
+  scm_define_function("string-downcase", 1, 0, 0, scm_c_string_downcase);
   scm_define_vararg_function("make-string", scm_c_make_string);
   scm_define_function("string-ref", 2, 0, 0, scm_c_string_ref);
   scm_define_function("string-set!", 3, 0, 0, scm_c_string_set);
@@ -1122,6 +1786,25 @@ void init_string() {
   scm_define_vararg_function("string", scm_c_string);
   scm_define_function("substring", 3, 0, 0, scm_c_substring);
   scm_define_vararg_function("string-append", scm_c_string_append);
+  scm_define_function("string-copy", -2, 0, 0, scm_c_string_copy_range);
+  scm_define_function("string-index", 2, 0, 0, scm_c_string_index);
+  scm_define_function("string-index-right", 2, 0, 0, scm_c_string_index_right);
+  scm_define_function("string-count", 2, 0, 0, scm_c_string_count);
+  scm_define_function("string-reverse", 1, 0, 0, scm_c_string_reverse);
+  scm_define_function("string-take", 2, 0, 0, scm_c_string_take);
+  scm_define_function("string-drop", 2, 0, 0, scm_c_string_drop);
+  scm_define_function("string-map", -2, 0, 0, scm_c_string_map);
+  scm_define_function("string-contains", 2, 0, 0, scm_c_string_contains);
+  scm_define_function("string-prefix?", 2, 0, 0, scm_c_string_prefix_p);
+  scm_define_function("string-suffix?", 2, 0, 0, scm_c_string_suffix_p);
+  scm_define_function("string-trim", 1, 0, 0, scm_c_string_trim);
+  scm_define_function("string-trim-right", 1, 0, 0, scm_c_string_trim_right);
+  scm_define_function("string-trim-both", 1, 0, 0, scm_c_string_trim_both);
+  scm_define_vararg_function("string-join", scm_c_string_join);
+  scm_define_vararg_function("sort", scm_c_sort);
+  scm_define_vararg_function("sort-list", scm_c_sort_list);
+  scm_define_vararg_function("stable-sort", scm_c_stable_sort);
+  scm_define_vararg_function("sort!", scm_c_sort_bang);
   scm_define_function("string->list", 1, 0, 0, scm_c_string_to_list);
   scm_define_function("list->string", 1, 0, 0, scm_c_list_to_string);
   scm_define_vararg_function("display", scm_c_display);

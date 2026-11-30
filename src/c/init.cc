@@ -38,6 +38,7 @@ void init_scm() {
   init_read_options(); // Initialize read options system (read-set!, read-enable, read-disable)
   init_debug_options(); // Initialize debug options system (debug-set!, debug-enable, debug-disable)
   init_exit();
+  init_getenv();
 
   // Register (gc) built-in to trigger garbage collection from Scheme.
   scm_define_function("gc", 0, 0, 0, scm_gc);

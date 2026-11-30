@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 
 // Common function to evaluate a parsed expression list
@@ -20,11 +21,33 @@ SCM *scm_eval_expression_list(SCM_List *expr_list) {
   return result;
 }
 
+// Resolve a relative load name against %load-path, like Guile's load-from-path.
+//
+// primitive-load used to parse the name as given, which meant a library that loads a
+// companion file by its installed name -- ice-9/syncase.scm loading "ice-9/psyntax.pp" --
+// failed unless the process happened to run from the installation root.
+static const char *resolve_against_load_path(const char *name) {
+  if (!name) return name;
+  if (name[0] == '/') return name;
+  if (!g_root_module || !is_module(g_root_module)) return name;
+  SCM *load_path = module_obarray_lookup(as<SCM_Module>(g_root_module), make_sym("%load-path"));
+  if (!load_path || !is_pair(load_path)) return name;
+  static char candidate[4096];
+  for (SCM_List *l = as<SCM_List>(load_path); l && l->data; l = l->next) {
+    if (!is_str(l->data)) continue;
+    snprintf(candidate, sizeof(candidate), "%s/%s", as<SCM_String>(l->data)->data, name);
+    FILE *f = fopen(candidate, "r");
+    if (f) { fclose(f); return candidate; }
+  }
+  return name;
+}
+
 // primitive-load: core file loading implementation (accepts const char *)
 SCM *scm_c_primitive_load(const char *filename) {
+  filename = resolve_against_load_path(filename);
   // Debug log: print the file path being loaded
   fprintf(stderr, "[load] Loading file: %s\n", filename);
-  
+
   // Use existing parse_file helper to get list of expressions
   SCM_List *expr_list = parse_file(filename);
   if (!expr_list) {
@@ -64,7 +87,7 @@ SCM *scm_primitive_load(SCM *filename) {
     eval_error("primitive-load: expected string");
   }
 
-  SCM_String *s = cast<SCM_String>(filename);
+  SCM_String *s = as<SCM_String>(filename);
   const char *fname = s->data;
   
   return scm_c_primitive_load(fname);
@@ -84,11 +107,11 @@ void init_load() {
     eval_error("init_load: root module not initialized");
     return;
   }
-  SCM_Module *root_module = cast<SCM_Module>(g_root_module);
+  SCM_Module *root_module = as<SCM_Module>(g_root_module);
   
   // Define in root module's obarray
   SCM_Symbol *load_path_sym = make_sym("%load-path");
-  scm_c_hash_set_eq(wrap(root_module->obarray), wrap(load_path_sym), scm_nil());
+  module_bind(root_module, load_path_sym, scm_nil());
 }
 
 

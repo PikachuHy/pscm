@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +28,7 @@ void rewind_wind_chain(SCM_List *common, SCM_List *target);
 __attribute__((no_sanitize("address")))
 #endif
 #endif
-SCM *scm_make_continuation(int *first) {
+SCM *scm_make_continuation(int *first, SCM_Environment *captured_env) {
   long stack_size = scm_stack_size(cont_base);
   long *src;
   SCM_DEBUG_CONT("stack_len: %ld\n", stack_size);
@@ -53,6 +54,10 @@ SCM *scm_make_continuation(int *first) {
   
   // Save current module (needed for variable lookup after continuation restore)
   cont->saved_module = scm_current_module();
+
+  // The saved stack image will refer to this environment by raw pointer when
+  // the continuation is replayed, so keep it reachable from the GC roots.
+  cont->saved_env = captured_env;
   
   *first = !setjmp(cont->cont_jump_buffer);
   if (*first) {
@@ -98,7 +103,7 @@ void copy_stack_and_call(SCM_Continuation *cont, SCM *args, long *dst) {
 }
 
 void scm_dynthrow(SCM *cont, SCM *args) {
-  auto continuation = cast<SCM_Continuation>(cont);
+  auto continuation = as<SCM_Continuation>(cont);
 
   // Handle wind chain: unwind current to common prefix, then rewind to continuation's wind chain
   SCM_List *common = unwind_wind_chain(continuation->wind_chain);

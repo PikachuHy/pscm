@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include <assert.h>
 
 // Helper function for type checking predicates
@@ -69,6 +70,13 @@ SCM *scm_c_is_string(SCM *arg) {
 }
 
 SCM *scm_c_is_symbol(SCM *arg) {
+  // A keyword is not a symbol. It is stored in a symbol object with a reserved
+  // " #:" name, which keeps `(eq? #:foo 'foo)` false without a new type; symbol?
+  // has to look past that representation to answer as Guile does.
+  if (arg && is_sym(arg)) {
+    const char *n = as<SCM_Symbol>(arg)->data;
+    if (n && n[0] == ' ' && n[1] == '#' && n[2] == ':') return scm_bool_false();
+  }
   return scm_c_type_check(arg, is_sym);
 }
 
@@ -89,7 +97,7 @@ SCM *scm_c_is_list(SCM *arg) {
   // Traverse the list to check if it's a proper list
   // A proper list ends with a node where next=nullptr and is_dotted=false
   // (cdr of the last node returns nil)
-  SCM_List *l = cast<SCM_List>(arg);
+  SCM_List *l = as<SCM_List>(arg);
   // Use a simple cycle detection: limit traversal count
   int count = 0;
   const int MAX_COUNT = 10000;  // Reasonable limit for list length

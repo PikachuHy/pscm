@@ -51,8 +51,18 @@
   (display " out of ")
   (write *tests-run*)
   (display " passed (")
-  (write (* (/ *tests-passed* *tests-run*) 100.0))
+  ;; Guard against a zero denominator: a suite whose tests never ran used to
+  ;; abort here with "division by zero", reporting a crash instead of the
+  ;; real problem (no tests ran). Treating 0/0 as 0% surfaces it properly.
+  (write (if (= *tests-run* 0)
+             0.0
+             (* (/ *tests-passed* *tests-run*) 100.0)))
   (display "%)")
+  (if (= *tests-run* 0)
+      (begin
+        (newline)
+        (display "ERROR: no tests were run\n")
+        (exit 1)))
   (if (< *tests-passed* *tests-run*) (exit 1))
   (newline))
 

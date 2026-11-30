@@ -4,6 +4,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <pthread.h>
+
 // Portability: MAP_ANONYMOUS might not be defined on all systems (use MAP_ANON
 // as fallback, which is the BSD spelling).
 #ifndef MAP_ANONYMOUS
@@ -29,7 +31,7 @@ static const int    LARGE_BUCKET      = 4;  // first-fit for blocks >= 129B
 static const int    NUM_BUCKETS       = 5;
 
 // Minimum GC threshold.
-static const size_t MIN_THRESHOLD = 2 * 1024 * 1024; // 2 MB
+static const size_t MIN_THRESHOLD = 8 * 1024 * 1024; // 8 MB
 
 // =========================================================================
 // Global GC state (definitions for externs in gc.h)
@@ -37,6 +39,13 @@ static const size_t MIN_THRESHOLD = 2 * 1024 * 1024; // 2 MB
 
 char            *g_heap_start = nullptr;
 char            *g_heap_end   = nullptr;
+// Region the collector actually owns: lowest segment start, highest segment end.
+// The conservative scan tests every word of the stack, so it cannot walk the
+// segment list per candidate -- but the header of a candidate sits
+// GC_HEADER_SIZE before the candidate, so the check has to be made on that
+// address. These bounds make it two comparisons.
+static char     *g_seg_floor  = nullptr;
+static char     *g_seg_ceil   = nullptr;
 static char     *g_gc_stack_top = nullptr;  // set from main() for full-stack scan
 TraceFn          trace_fns[GC_TYPE_COUNT] = { nullptr };
 SweepFn          sweep_fns[GC_TYPE_COUNT] = { nullptr };
@@ -200,6 +209,11 @@ static void *bump_allocate(size_t total_size) {
     if (seg->start < g_heap_start) g_heap_start = seg->start;
     if (seg->start + seg->size > g_heap_end) g_heap_end = seg->start + seg->size;
 
+    // Same, for the conservative scan's per-candidate check. Only touched when
+    // a segment is created, never per allocation.
+    if (!g_seg_floor || seg->start < g_seg_floor) g_seg_floor = seg->start;
+    if (!g_seg_ceil || seg->start + seg->size > g_seg_ceil) g_seg_ceil = seg->start + seg->size;
+
     bump = seg->start;
   }
 
@@ -292,8 +306,61 @@ void *gc_alloc(TypeTag tag, size_t size) {
 // Root registration
 // =========================================================================
 
+// Symbol intern table, registered by symbol.cc. Every non-null entry is a
+// symbol that must survive collection.
+static void *g_symbol_intern_table = nullptr;
+static size_t g_symbol_intern_capacity = 0;
+
+static void *g_small_int_table = nullptr;
+static size_t g_small_int_count = 0;
+void gc_set_small_int_cache(void *table, size_t count) {
+  g_small_int_table = table;
+  g_small_int_count = count;
+}
+
+void gc_set_symbol_intern(void *table, size_t capacity) {
+  g_symbol_intern_table = table;
+  g_symbol_intern_capacity = capacity;
+}
+
 void gc_set_stack_top(void *marker) {
   g_gc_stack_top = (char *)marker;
+}
+
+// Upper bound (highest address) of the region to scan for conservative roots:
+// everything from the current frame up to the base of this thread's stack.
+//
+// Relying on the marker passed to gc_set_stack_top() alone is fragile: the
+// bundled driver sets it, but an embedding host may not, and in that case the
+// scan is skipped entirely and objects referenced only from the C stack (a
+// closure's captured environment, say) get collected. Deriving the ceiling
+// from the thread's real stack base removes that requirement.
+static char *stack_scan_ceiling(void) {
+  char *base = nullptr;
+#if defined(__APPLE__)
+  // Prefer the marker recorded by main(): it is inside a frame that is certainly
+  // mapped, whereas the address from pthread_get_stackaddr_np is the top of the
+  // reservation, whose last pages are not backed until the stack grows into
+  // them -- reading there is what the intermittent SIGSEGV came from.
+  if (g_gc_stack_top) {
+    return g_gc_stack_top;
+  }
+  base = (char *)pthread_get_stackaddr_np(pthread_self());
+#elif defined(__linux__)
+  pthread_attr_t attr;
+  if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+    void *addr = nullptr;
+    size_t size = 0;
+    if (pthread_attr_getstack(&attr, &addr, &size) == 0) {
+      base = (char *)addr + size;
+    }
+    pthread_attr_destroy(&attr);
+  }
+#endif
+  if (base) {
+    return base;
+  }
+  return g_gc_stack_top;
 }
 
 void gc_register_root(SCM **ptr, const char *name) {
@@ -311,10 +378,33 @@ void gc_register_root(SCM **ptr, const char *name) {
 // Conservative root scanning
 // =========================================================================
 
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+__attribute__((no_sanitize("address")))
+#endif
+#endif
 static void mark_if_valid_block(void *ptr, MarkStack *stack) {
   if (!ptr) return;
   char *cptr = (char *)ptr;
   if (cptr < g_heap_start || cptr >= g_heap_end) return;
+
+  // The envelope check above is not enough, for two reasons.
+  //
+  // First, g_heap_start/g_heap_end span every segment, so a candidate in the gap
+  // *between* two segments passes it.
+  //
+  // Second, the header is GC_HEADER_SIZE bytes *before* the candidate, so a
+  // candidate a few bytes inside a region boundary has its header outside it --
+  // reading that header is a read of bytes the region never owned.
+  //
+  // Both are covered by testing the header address against the bounds of the
+  // region the collector actually owns. Done as two comparisons rather than a
+  // segment-list walk: this runs for every word of a conservative stack scan,
+  // and the walk made a collection three times slower.
+  {
+    const char *hdr = cptr - GC_HEADER_SIZE;
+    if (hdr < g_seg_floor || hdr + (long)sizeof(GCBlock) > g_seg_ceil) return;
+  }
 
   // The most common case: ptr points to the start of object data,
   // which is GC_HEADER_SIZE bytes after the block header.
@@ -329,7 +419,34 @@ static void mark_if_valid_block(void *ptr, MarkStack *stack) {
   }
 }
 
+// Reading arbitrary words out of the C stack is deliberately out of bounds --
+// the whole point is to find roots the compiler does not tell us about. Under
+// ASan that trip through frame redzones is reported as a stack-buffer-overflow
+// and, worse, ASan's poisoning makes the reads unreliable. Floor-stoners such
+// as Guile do the same thing; suppress the check for this function only.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+__attribute__((no_sanitize("address")))
+#endif
+#endif
 static void scan_conservative_roots(MarkStack *stack) {
+  if (g_small_int_table) {
+    void **ints = (void **)g_small_int_table;
+    for (size_t i = 0; i < g_small_int_count; i++) {
+      mark_if_valid_block(ints[i], stack);
+    }
+  }
+
+  // 0. Interned symbols. These are reachable by design -- interning promises
+  // that a symbol stays valid for the whole program -- even when no Scheme
+  // object mentions them, so they are marked unconditionally.
+  if (g_symbol_intern_table) {
+    void **symtab = (void **)g_symbol_intern_table;
+    for (size_t i = 0; i < g_symbol_intern_capacity; i++) {
+      mark_if_valid_block(symtab[i], stack);
+    }
+  }
+
   // 1. Registered roots.
   for (int i = 0; i < g_num_roots; i++) {
     if (g_root_registry[i].ptr) {
@@ -342,6 +459,10 @@ static void scan_conservative_roots(MarkStack *stack) {
   // block, so its entries (including user defines) must be traced here.
   SCM_Environment::List *elist = g_env.dummy.next;
   while (elist) {
+    // g_env's frame is a static object, but the bindings hanging off it are heap
+    // blocks: they have to be marked themselves or the sweep reclaims them and
+    // every global binding disappears.
+    mark_if_valid_block(elist, stack);
     if (elist->data && elist->data->value) {
       mark_if_valid_block(elist->data->value, stack);
     }
@@ -367,9 +488,9 @@ static void scan_conservative_roots(MarkStack *stack) {
   //    below cont_base.
   char  stack_top; // address of a local variable = near the stack pointer
   char *scan_start = &stack_top;
-  char *scan_end   = g_gc_stack_top;
+  char *scan_end   = stack_scan_ceiling();
 
-  if (!scan_end) return; // no stack marker yet -- nothing to scan
+  if (!scan_end) return; // could not determine a stack base
 
   // Stack grows downward: scan_start < scan_end on most platforms.
   if (scan_start > scan_end) {
@@ -474,7 +595,9 @@ void run_gc() {
 
 SCM *scm_gc() {
   run_gc();
-  return scm_nil();
+  // (gc) exists for its side effect. Returning nil made the value-printing
+  // REPL/driver emit a stray "()"; Guile returns the unspecified value.
+  return scm_none();
 }
 
 // =========================================================================
@@ -548,6 +671,10 @@ static void trace_cont(GCBlock *block, MarkStack *stack) {
   trace_ptr(cont->arg,          stack); // SCM*
   trace_ptr(cont->saved_module, stack); // SCM*
   trace_ptr(cont->wind_chain,   stack); // SCM_List*
+  // The lexical environment that was live at capture time. The saved stack
+  // image holds raw pointers into it, so it is a genuine root. Missing this
+  // made (let ((v ...)) (call/cc ...)) replay against a freed environment.
+  trace_ptr(cont->saved_env,    stack); // SCM_Environment*
   // stack_data / dst / stack_src are internal C data -- not traced.
 }
 
@@ -599,6 +726,8 @@ static void trace_env(GCBlock *block, MarkStack *stack) {
   // value stored inside each entry.
   SCM_Environment::List *list = env->dummy.next;
   while (list) {
+    // The node itself, as well as its value.
+    trace_ptr(list, stack);
     if (list->data) {
       trace_ptr(list->data->value, stack);
     }
@@ -608,6 +737,21 @@ static void trace_env(GCBlock *block, MarkStack *stack) {
   // Parent environment.
   trace_ptr(env->parent, stack);
   trace_ptr(env->module, stack);
+}
+
+// --- GC_ENV_NODE ------------------------------------------------------
+static void trace_env_node(GCBlock *block, MarkStack *stack) {
+  SCM_Environment::List *node = (SCM_Environment::List *)block_to_obj(block);
+  if (node->data_store.value) {
+    trace_ptr(node->data_store.value, stack);
+  }
+  if (node->next) {
+    trace_ptr(node->next, stack);
+  }
+}
+
+static void sweep_env_node(GCBlock *) {
+  // The symbol is interned and the value is collector-managed.
 }
 
 // --- GC_STRING --------------------------------------------------------
@@ -653,18 +797,8 @@ static void trace_variable(GCBlock *block, MarkStack *stack) {
 // --- GC_ENV -----------------------------------------------------------
 static void sweep_env(GCBlock *block) {
   SCM_Environment *env = (SCM_Environment *)block_to_obj(block);
-  SCM_Environment::List *list = env->dummy.next;
-  while (list) {
-    SCM_Environment::List *next = list->next;
-    if (list->data) {
-      if (list->data->key) {
-        delete[] list->data->key;
-      }
-      delete list->data;
-    }
-    delete list;
-    list = next;
-  }
+  // Bindings are heap blocks (GC_ENV_NODE) reclaimed by their own sweep; freeing
+  // them with `delete` here would hand collector memory to libsystem.
   env->dummy.next = nullptr;
 }
 
@@ -779,6 +913,10 @@ void gc_init() {
 
   g_heap_start = seg->start;
   g_heap_end   = seg->start + seg->size;
+  // The conservative scan's bounds have to be set here too: the initial segment
+  // is created by gc_init, not by the growth path in gc_alloc.
+  g_seg_floor  = seg->start;
+  g_seg_ceil   = seg->start + seg->size;
 
   // 2. Clear free lists (already zero-initialised statically).
   for (int i = 0; i < NUM_BUCKETS; i++) {
@@ -803,6 +941,8 @@ void gc_init() {
   trace_fns[GC_MACRO]     = trace_macro;
   trace_fns[GC_VARIABLE]  = trace_variable;
   trace_fns[GC_SMOB]      = trace_smob;
+  trace_fns[GC_ENV_NODE]  = trace_env_node;
+  sweep_fns[GC_ENV_NODE]  = sweep_env_node;
 
   // 4. Register sweep functions (free external resources).
   sweep_fns[GC_SCM]       = sweep_scm;

@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 #include "smob.h"
 #include <type_traits>
@@ -14,15 +15,15 @@ bool _sym_eq(SCM *lhs, SCM *rhs) {
   
   // Handle symbols
   if (is_sym(lhs) && is_sym(rhs)) {
-    auto sym1 = cast<SCM_Symbol>(lhs);
-    auto sym2 = cast<SCM_Symbol>(rhs);
+    auto sym1 = as<SCM_Symbol>(lhs);
+    auto sym2 = as<SCM_Symbol>(rhs);
     return strcmp(sym1->data, sym2->data) == 0;
   }
   
   // Handle strings
   if (is_str(lhs) && is_str(rhs)) {
-    auto str1 = cast<SCM_String>(lhs);
-    auto str2 = cast<SCM_String>(rhs);
+    auto str1 = as<SCM_String>(lhs);
+    auto str2 = as<SCM_String>(rhs);
     if (str1->len != str2->len) {
       return false;
     }
@@ -39,8 +40,8 @@ static bool _equal_recursive(SCM *lhs, SCM *rhs);
 // Helper function for equal? to compare lists recursively
 // This function handles both proper lists and dotted pairs
 static bool _list_equal(SCM *lhs, SCM *rhs) {
-  auto l1 = cast<SCM_List>(lhs);
-  auto l2 = cast<SCM_List>(rhs);
+  auto l1 = as<SCM_List>(lhs);
+  auto l2 = as<SCM_List>(rhs);
   
   while (l1 && l2) {
     // For equal?, recursively compare elements using equal?
@@ -93,8 +94,8 @@ static bool _list_equal(SCM *lhs, SCM *rhs) {
 
 // Legacy function for backward compatibility (used by _eq)
 bool _list_eq(SCM *lhs, SCM *rhs) {
-  auto l1 = cast<SCM_List>(lhs);
-  auto l2 = cast<SCM_List>(rhs);
+  auto l1 = as<SCM_List>(lhs);
+  auto l2 = as<SCM_List>(rhs);
   while (l1 && l2) {
     if (!_eq(l1->data, l2->data)) {
       return false;
@@ -110,8 +111,8 @@ bool _list_eq(SCM *lhs, SCM *rhs) {
 
 // Helper function for equal? to compare vectors recursively
 static bool _vector_equal(SCM *lhs, SCM *rhs) {
-  auto v1 = cast<SCM_Vector>(lhs);
-  auto v2 = cast<SCM_Vector>(rhs);
+  auto v1 = as<SCM_Vector>(lhs);
+  auto v2 = as<SCM_Vector>(rhs);
   
   // Vectors must have the same length
   if (v1->length != v2->length) {
@@ -130,8 +131,8 @@ static bool _vector_equal(SCM *lhs, SCM *rhs) {
 
 // Legacy function for backward compatibility (used by _eq)
 bool _vector_eq(SCM *lhs, SCM *rhs) {
-  auto v1 = cast<SCM_Vector>(lhs);
-  auto v2 = cast<SCM_Vector>(rhs);
+  auto v1 = as<SCM_Vector>(lhs);
+  auto v2 = as<SCM_Vector>(rhs);
   
   // Vectors must have the same length
   if (v1->length != v2->length) {
@@ -253,9 +254,9 @@ SCM *scm_c_is_eq(SCM *lhs, SCM *rhs) {
   case SCM::BOOL:
     return (is_true(lhs) == is_true(rhs)) ? scm_bool_true() : scm_bool_false();
   case SCM::SYM:
-  case SCM::STR:
-    // For symbols and strings, compare by content (they are interned)
     return _sym_eq(lhs, rhs) ? scm_bool_true() : scm_bool_false();
+  case SCM::STR:
+    return scm_bool_false();
   default:
     return scm_bool_false();
   }
@@ -307,9 +308,9 @@ SCM *scm_c_is_eqv(SCM *lhs, SCM *rhs) {
   case SCM::BOOL:
     return (is_true(lhs) == is_true(rhs)) ? scm_bool_true() : scm_bool_false();
   case SCM::SYM:
-  case SCM::STR:
-    // For symbols and strings, compare by content (they are interned)
     return _sym_eq(lhs, rhs) ? scm_bool_true() : scm_bool_false();
+  case SCM::STR:
+    return scm_bool_false();
   default:
     return scm_bool_false();
   }
@@ -363,8 +364,8 @@ static bool _equal_recursive(SCM *lhs, SCM *rhs) {
     return _sym_eq(lhs, rhs);
   case SCM::SMOB:
     {
-      SCM_Smob *s1 = cast<SCM_Smob>(lhs);
-      SCM_Smob *s2 = cast<SCM_Smob>(rhs);
+      SCM_Smob *s1 = as<SCM_Smob>(lhs);
+      SCM_Smob *s2 = as<SCM_Smob>(rhs);
       
       // Types must match
       if (s1->tag != s2->tag) {

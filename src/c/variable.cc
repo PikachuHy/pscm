@@ -1,17 +1,18 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 #include <cstring>
 
 // Make a variable initialized to a value
 SCM *scm_make_variable(SCM *init) {
-  auto var = (SCM_Variable *)gc_alloc(GC_VARIABLE, sizeof(SCM_Variable));
+  auto var = gc_new<SCM_Variable>(GC_VARIABLE);
   var->value = init;
   return wrap(var);
 }
 
 // Make an undefined variable
 SCM *scm_make_undefined_variable(void) {
-  auto var = (SCM_Variable *)gc_alloc(GC_VARIABLE, sizeof(SCM_Variable));
+  auto var = gc_new<SCM_Variable>(GC_VARIABLE);
   var->value = nullptr;  // nullptr means unbound
   return wrap(var);
 }
@@ -26,7 +27,7 @@ SCM *scm_variable_ref(SCM *var) {
   if (!is_variable(var)) {
     eval_error("variable-ref: expected variable object");
   }
-  SCM_Variable *v = cast<SCM_Variable>(var);
+  SCM_Variable *v = as<SCM_Variable>(var);
   if (!v->value) {
     eval_error("variable-ref: variable is unbound");
   }
@@ -38,7 +39,7 @@ SCM *scm_variable_set_x(SCM *var, SCM *val) {
   if (!is_variable(var)) {
     eval_error("variable-set!: expected variable object");
   }
-  SCM_Variable *v = cast<SCM_Variable>(var);
+  SCM_Variable *v = as<SCM_Variable>(var);
   v->value = val;
   return scm_none();  // Return unspecified value
 }
@@ -48,7 +49,7 @@ SCM *scm_variable_bound_p(SCM *var) {
   if (!is_variable(var)) {
     eval_error("variable-bound?: expected variable object");
   }
-  SCM_Variable *v = cast<SCM_Variable>(var);
+  SCM_Variable *v = as<SCM_Variable>(var);
   return bool_to_scm(v->value != nullptr);
 }
 
@@ -77,7 +78,7 @@ SCM *scm_lookup(SCM *sym) {
     eval_error("scm_lookup: expected symbol");
   }
   
-  SCM_Symbol *sym_obj = cast<SCM_Symbol>(sym);
+  SCM_Symbol *sym_obj = as<SCM_Symbol>(sym);
   
   // Look up in current environment/module
   SCM *value = scm_env_search(&g_env, sym_obj);

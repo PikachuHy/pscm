@@ -1,33 +1,30 @@
 #include "pscm.h"
 #include "eval.h"
+#include "runtime.h"
 
 // Helper function for make-vector implementation
 static SCM *scm_c_make_vector_impl(SCM *len_scm, SCM *fill_scm) {
-  if (!is_num(len_scm)) {
+  int64_t signed_len = 0;
+  if (!try_arg_int(len_scm, signed_len)) {
     eval_error("make-vector: first argument must be an integer");
     return nullptr;
   }
-  int64_t len = (int64_t)len_scm->value;
-  if (len < 0) {
+  if (signed_len < 0) {
     eval_error("make-vector: length must be non-negative");
     return nullptr;
   }
-  
+  size_t len = static_cast<size_t>(signed_len);
+
   // Get optional fill value (default to unspecified/none)
   SCM *fill = fill_scm ? fill_scm : scm_none();
-  
-  // Create vector
-  SCM_Vector *vec = (SCM_Vector *)gc_alloc(GC_VECTOR, sizeof(SCM_Vector));
-  vec->length = (size_t)len;
-  if (len > 0) {
-    vec->elements = new SCM*[len];
-    for (size_t i = 0; i < (size_t)len; i++) {
-      vec->elements[i] = fill;
-    }
-  } else {
-    vec->elements = nullptr;
+
+  SCM_Vector *vec = gc_new<SCM_Vector>(GC_VECTOR);
+  vec->length = len;
+  vec->elements = allocate_elements<SCM *>(len);
+  for (size_t i = 0; i < len; i++) {
+    vec->elements[i] = fill;
   }
-  
+
   return wrap(vec);
 }
 
@@ -45,29 +42,17 @@ SCM *scm_c_make_vector(SCM_List *args) {
 
 // vector: Create a vector from arguments
 SCM *scm_c_vector(SCM_List *args) {
-  SCM_Vector *vec = (SCM_Vector *)gc_alloc(GC_VECTOR, sizeof(SCM_Vector));
-  size_t count = 0;
+  size_t count = static_cast<size_t>(arg_count(args));
+
+  SCM_Vector *vec = gc_new<SCM_Vector>(GC_VECTOR);
+  vec->length = count;
+  vec->elements = allocate_elements<SCM *>(count);
   SCM_List *current = args;
-  
-  // Count arguments
-  while (current) {
-    count++;
+  for (size_t i = 0; i < count; i++) {
+    vec->elements[i] = current->data;
     current = current->next;
   }
-  
-  vec->length = count;
-  if (count > 0) {
-    vec->elements = new SCM*[count];
-    current = args;
-    size_t i = 0;
-    while (current) {
-      vec->elements[i++] = current->data;
-      current = current->next;
-    }
-  } else {
-    vec->elements = nullptr;
-  }
-  
+
   return wrap(vec);
 }
 
@@ -77,12 +62,8 @@ SCM *scm_c_vector_length(SCM *vec) {
     eval_error("vector-length: expected vector");
     return nullptr;
   }
-  SCM_Vector *v = cast<SCM_Vector>(vec);
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::NUM;
-  scm->value = (void*)(int64_t)v->length;
-  scm->source_loc = nullptr;
-  return scm;
+  SCM_Vector *v = as<SCM_Vector>(vec);
+  return make_int(static_cast<int64_t>(v->length));
 }
 
 // vector-ref: Return element at index k of vector
@@ -91,13 +72,13 @@ SCM *scm_c_vector_ref(SCM *vec, SCM *k) {
     eval_error("vector-ref: expected vector");
     return nullptr;
   }
-  if (!is_num(k)) {
+  int64_t idx = 0;
+  if (!try_arg_int(k, idx)) {
     eval_error("vector-ref: expected integer index");
     return nullptr;
   }
-  
-  SCM_Vector *v = cast<SCM_Vector>(vec);
-  int64_t idx = (int64_t)k->value;
+
+  SCM_Vector *v = as<SCM_Vector>(vec);
   
   if (idx < 0 || (size_t)idx >= v->length) {
     eval_error("vector-ref: index out of range");
@@ -113,13 +94,13 @@ SCM *scm_c_vector_set(SCM *vec, SCM *k, SCM *obj) {
     eval_error("vector-set!: expected vector");
     return nullptr;
   }
-  if (!is_num(k)) {
+  int64_t idx = 0;
+  if (!try_arg_int(k, idx)) {
     eval_error("vector-set!: expected integer index");
     return nullptr;
   }
-  
-  SCM_Vector *v = cast<SCM_Vector>(vec);
-  int64_t idx = (int64_t)k->value;
+
+  SCM_Vector *v = as<SCM_Vector>(vec);
   
   if (idx < 0 || (size_t)idx >= v->length) {
     eval_error("vector-set!: index out of range");
@@ -130,6 +111,36 @@ SCM *scm_c_vector_set(SCM *vec, SCM *k, SCM *obj) {
   return scm_none();
 }
 
+// vector-fill!: Set every element to obj. Returns the unspecified value, as
+// Guile 1.8 does (the mutated vector is inspected by the caller).
+SCM *scm_c_vector_fill(SCM *vec, SCM *obj) {
+  if (!is_vector(vec)) {
+    eval_error("vector-fill!: expected vector");
+    return nullptr;
+  }
+  SCM_Vector *v = as<SCM_Vector>(vec);
+  for (size_t i = 0; i < v->length; i++) {
+    v->elements[i] = obj;
+  }
+  return scm_none();
+}
+
+// vector-copy: Shallow copy of a vector.
+SCM *scm_c_vector_copy(SCM *vec) {
+  if (!is_vector(vec)) {
+    eval_error("vector-copy: expected vector");
+    return nullptr;
+  }
+  SCM_Vector *src = as<SCM_Vector>(vec);
+  SCM_Vector *dst = gc_new<SCM_Vector>(GC_VECTOR);
+  dst->length = src->length;
+  dst->elements = allocate_elements<SCM *>(src->length);
+  for (size_t i = 0; i < src->length; i++) {
+    dst->elements[i] = src->elements[i];
+  }
+  return wrap(dst);
+}
+
 // vector->list: Convert vector to list
 SCM *scm_c_vector_to_list(SCM *vec) {
   if (!is_vector(vec)) {
@@ -137,7 +148,7 @@ SCM *scm_c_vector_to_list(SCM *vec) {
     return nullptr;
   }
   
-  SCM_Vector *v = cast<SCM_Vector>(vec);
+  SCM_Vector *v = as<SCM_Vector>(vec);
   
   if (v->length == 0) {
     return scm_nil();
@@ -146,10 +157,9 @@ SCM *scm_c_vector_to_list(SCM *vec) {
   // Build list from end to beginning
   SCM_List *result = nullptr;
   for (int i = (int)v->length - 1; i >= 0; i--) {
-    SCM_List *cell = (SCM_List *)gc_alloc(GC_LIST, sizeof(SCM_List));
+    SCM_List *cell = gc_new<SCM_List>(GC_LIST);
     cell->data = v->elements[i];
     cell->next = result;
-    cell->is_dotted = false;
     result = cell;
   }
   
@@ -160,10 +170,7 @@ SCM *scm_c_vector_to_list(SCM *vec) {
 SCM *scm_c_list_to_vector(SCM *list) {
   if (is_nil(list)) {
     // Empty list: return empty vector
-    SCM_Vector *vec = (SCM_Vector *)gc_alloc(GC_VECTOR, sizeof(SCM_Vector));
-    vec->length = 0;
-    vec->elements = nullptr;
-    return wrap(vec);
+    return wrap(gc_new<SCM_Vector>(GC_VECTOR));
   }
   
   if (!is_pair(list)) {
@@ -173,7 +180,7 @@ SCM *scm_c_list_to_vector(SCM *list) {
   
   // Count elements
   size_t count = 0;
-  SCM_List *current = cast<SCM_List>(list);
+  SCM_List *current = as<SCM_List>(list);
   while (current) {
     count++;
     if (!current->next) {
@@ -183,20 +190,15 @@ SCM *scm_c_list_to_vector(SCM *list) {
   }
   
   // Create vector
-  SCM_Vector *vec = (SCM_Vector *)gc_alloc(GC_VECTOR, sizeof(SCM_Vector));
+  SCM_Vector *vec = gc_new<SCM_Vector>(GC_VECTOR);
   vec->length = count;
-  if (count > 0) {
-    vec->elements = new SCM*[count];
-    current = cast<SCM_List>(list);
-    size_t i = 0;
-    while (current && i < count) {
-      vec->elements[i++] = current->data;
-      current = current->next;
-    }
-  } else {
-    vec->elements = nullptr;
+  vec->elements = allocate_elements<SCM *>(count);
+  current = as<SCM_List>(list);
+  for (size_t i = 0; i < count && current; i++) {
+    vec->elements[i] = current->data;
+    current = current->next;
   }
-  
+
   return wrap(vec);
 }
 
@@ -208,4 +210,6 @@ void init_vector() {
   scm_define_function("vector-set!", 3, 0, 0, scm_c_vector_set);
   scm_define_function("vector->list", 1, 0, 0, scm_c_vector_to_list);
   scm_define_function("list->vector", 1, 0, 0, scm_c_list_to_vector);
+  scm_define_function("vector-fill!", 2, 0, 0, scm_c_vector_fill);
+  scm_define_function("vector-copy", 1, 0, 0, scm_c_vector_copy);
 }

@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 
 // Wrapper function for apply as a builtin function
@@ -20,11 +21,11 @@ SCM *scm_call_0(SCM *proc) {
   }
   
   if (is_proc(proc)) {
-    SCM_Procedure *proc_obj = cast<SCM_Procedure>(proc);
+    SCM_Procedure *proc_obj = as<SCM_Procedure>(proc);
     SCM_Environment *env = proc_obj->env ? proc_obj->env : &g_env;
     return apply_procedure(env, proc_obj, nullptr);
   } else if (is_func(proc)) {
-    SCM_Function *func_obj = cast<SCM_Function>(proc);
+    SCM_Function *func_obj = as<SCM_Function>(proc);
     SCM_List dummy_list;
     dummy_list.data = proc;
     dummy_list.next = nullptr;
@@ -44,12 +45,12 @@ SCM *scm_call_1(SCM *proc, SCM *arg1) {
   }
   
   if (is_proc(proc)) {
-    SCM_Procedure *proc_obj = cast<SCM_Procedure>(proc);
+    SCM_Procedure *proc_obj = as<SCM_Procedure>(proc);
     SCM_Environment *env = proc_obj->env ? proc_obj->env : &g_env;
     SCM_List *args = make_list(arg1);
     return apply_procedure(env, proc_obj, args);
   } else if (is_func(proc)) {
-    SCM_Function *func_obj = cast<SCM_Function>(proc);
+    SCM_Function *func_obj = as<SCM_Function>(proc);
     SCM_List dummy_list;
     dummy_list.data = proc;
     SCM_List *arg_list = make_list(arg1);
@@ -70,13 +71,13 @@ SCM *scm_call_2(SCM *proc, SCM *arg1, SCM *arg2) {
   }
   
   if (is_proc(proc)) {
-    SCM_Procedure *proc_obj = cast<SCM_Procedure>(proc);
+    SCM_Procedure *proc_obj = as<SCM_Procedure>(proc);
     SCM_Environment *env = proc_obj->env ? proc_obj->env : &g_env;
     SCM_List *args = make_list(arg1);
     args->next = make_list(arg2);
     return apply_procedure(env, proc_obj, args);
   } else if (is_func(proc)) {
-    SCM_Function *func_obj = cast<SCM_Function>(proc);
+    SCM_Function *func_obj = as<SCM_Function>(proc);
     SCM_List dummy_list;
     dummy_list.data = proc;
     SCM_List *arg_list = make_list(arg1);
@@ -98,14 +99,14 @@ SCM *scm_call_3(SCM *proc, SCM *arg1, SCM *arg2, SCM *arg3) {
   }
   
   if (is_proc(proc)) {
-    SCM_Procedure *proc_obj = cast<SCM_Procedure>(proc);
+    SCM_Procedure *proc_obj = as<SCM_Procedure>(proc);
     SCM_Environment *env = proc_obj->env ? proc_obj->env : &g_env;
     SCM_List *args = make_list(arg1);
     args->next = make_list(arg2);
     args->next->next = make_list(arg3);
     return apply_procedure(env, proc_obj, args);
   } else if (is_func(proc)) {
-    SCM_Function *func_obj = cast<SCM_Function>(proc);
+    SCM_Function *func_obj = as<SCM_Function>(proc);
     SCM_List dummy_list;
     dummy_list.data = proc;
     SCM_List *arg_list = make_list(arg1);
@@ -130,18 +131,18 @@ SCM *scm_apply_0(SCM *proc, SCM *args) {
   // args can be nil (empty list) or a pair (list)
   SCM_List *args_list = nullptr;
   if (is_pair(args)) {
-    args_list = cast<SCM_List>(args);
+    args_list = as<SCM_List>(args);
   } else if (!is_nil(args)) {
     eval_error("scm_apply_0: args must be a list or nil");
     return nullptr;
   }
   
   if (is_proc(proc)) {
-    SCM_Procedure *proc_obj = cast<SCM_Procedure>(proc);
+    SCM_Procedure *proc_obj = as<SCM_Procedure>(proc);
     SCM_Environment *env = proc_obj->env ? proc_obj->env : &g_env;
     return apply_procedure(env, proc_obj, args_list);
   } else if (is_func(proc)) {
-    SCM_Function *func_obj = cast<SCM_Function>(proc);
+    SCM_Function *func_obj = as<SCM_Function>(proc);
     SCM_List dummy_list;
     dummy_list.data = proc;
     dummy_list.next = args_list;
@@ -235,7 +236,7 @@ SCM *eval_apply(SCM_Environment *env, SCM_List *l) {
     
     // Append all elements from the last argument list
     if (is_pair(last_arg)) {
-      SCM_List *last_list = cast<SCM_List>(last_arg);
+      SCM_List *last_list = as<SCM_List>(last_arg);
       while (last_list) {
         SCM *elem = last_list->data;
         SCM_List *node = make_list(elem);
@@ -300,7 +301,7 @@ SCM *eval_apply(SCM_Environment *env, SCM_List *l) {
   
   // Then append all elements from the last argument list
   if (is_pair(last_arg)) {
-    SCM_List *last_list = cast<SCM_List>(last_arg);
+    SCM_List *last_list = as<SCM_List>(last_arg);
     while (last_list) {
       SCM *elem;
       if (args_evaluated) {
@@ -324,12 +325,18 @@ SCM *eval_apply(SCM_Environment *env, SCM_List *l) {
   
   // Apply the procedure with the combined arguments
   if (is_proc(proc)) {
-    SCM_Procedure *proc_obj = cast<SCM_Procedure>(proc);
+    SCM_Procedure *proc_obj = as<SCM_Procedure>(proc);
     return apply_procedure(env, proc_obj, args_dummy.next);
   } else if (is_func(proc)) {
-    SCM_Function *func_obj = cast<SCM_Function>(proc);
+    SCM_Function *func_obj = as<SCM_Function>(proc);
     // Special handling for apply: if apply is being applied, we need to handle it specially
-    if (func_obj->name && strcmp(func_obj->name->data, "apply") == 0) {
+    // Interned pointer comparison: same class of waste as the two sites in
+    // eval.cc and function.cc, on the apply path.
+    static SCM_Symbol *const sym_apply_a = make_sym("apply");
+    static SCM_Symbol *const sym_map_a = make_sym("map");
+    static SCM_Symbol *const sym_call_cc_a = make_sym("call/cc");
+    static SCM_Symbol *const sym_call_cc_long_a = make_sym("call-with-current-continuation");
+    if (func_obj->name == sym_apply_a) {
       // This is apply being applied - construct a call list and use eval_apply
       // args_dummy.next contains the arguments for apply: (proc arg1 arg2 ... args-list)
       // We need to mark that arguments are already evaluated
@@ -342,7 +349,7 @@ SCM *eval_apply(SCM_Environment *env, SCM_List *l) {
       return eval_apply(env, &apply_call);
     }
     // Special handling for map: if map is being applied, we need to handle it specially
-    if (func_obj->name && strcmp(func_obj->name->data, "map") == 0) {
+    if (func_obj->name == sym_map_a) {
       // This is map being applied - construct a call list and use eval_map
       // args_dummy.next contains the arguments for map: (proc list1 list2 ...)
       SCM_List map_call;
@@ -351,8 +358,7 @@ SCM *eval_apply(SCM_Environment *env, SCM_List *l) {
       return eval_map(env, &map_call);
     }
     // Special handling for call-with-current-continuation: if it's being applied, handle it specially
-    if (func_obj->name && (strcmp(func_obj->name->data, "call-with-current-continuation") == 0 || 
-                           strcmp(func_obj->name->data, "call/cc") == 0)) {
+    if (func_obj->name == sym_call_cc_a || func_obj->name == sym_call_cc_long_a) {
       // This is call-with-current-continuation being applied
       // args_dummy.next should contain a single argument (the procedure)
       if (!args_dummy.next) {
@@ -372,7 +378,7 @@ SCM *eval_apply(SCM_Environment *env, SCM_List *l) {
       }
       // Create continuation and call procedure
       int first;
-      auto cont = scm_make_continuation(&first);
+      auto cont = scm_make_continuation(&first, env);
       if (!first) {
         // Continuation was invoked, return the argument
         return cont;
@@ -380,14 +386,14 @@ SCM *eval_apply(SCM_Environment *env, SCM_List *l) {
       // Call procedure with continuation
       SCM_List *cont_list = make_list(cont);
       if (is_proc(proc_arg)) {
-        return apply_procedure(env, cast<SCM_Procedure>(proc_arg), cont_list);
+        return apply_procedure(env, as<SCM_Procedure>(proc_arg), cont_list);
       } else {
         // For function, evaluate arguments and call
         SCM_List *evaled_args = eval_list_with_env(env, cont_list);
         SCM_List func_call;
         func_call.data = proc_arg;
         func_call.next = evaled_args;
-        return eval_with_func(cast<SCM_Function>(proc_arg), &func_call);
+        return eval_with_func(as<SCM_Function>(proc_arg), &func_call);
       }
     }
     SCM_List *evaled_args = eval_list_with_env(env, args_dummy.next);

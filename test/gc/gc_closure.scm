@@ -8,7 +8,7 @@
 ;; CHECK: 1
 (c)
 
-;; CHECK: ()
+;; CHECK-NOT: ()
 (gc)
 
 ;; CHECK: 2

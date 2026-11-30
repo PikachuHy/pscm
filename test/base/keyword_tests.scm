@@ -1,6 +1,6 @@
 ;; RUN: %pscm_cc --test %s | FileCheck %s
 
-;; CHECK: #:use
+;; CHECK: :use
 :use
 
 ;; CHECK: #t

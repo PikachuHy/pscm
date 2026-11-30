@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 #include <string.h>
 #include <stdint.h>
@@ -120,17 +121,17 @@ static SCM_Symbol *extract_symbol(SCM *arg) {
   
   // Check if it's a quote form: (quote symbol)
   if (is_pair(arg)) {
-    SCM_List *arg_list = cast<SCM_List>(arg);
+    SCM_List *arg_list = as<SCM_List>(arg);
     if (arg_list->data && is_sym(arg_list->data)) {
-      SCM_Symbol *quote_sym = cast<SCM_Symbol>(arg_list->data);
+      SCM_Symbol *quote_sym = as<SCM_Symbol>(arg_list->data);
       if (strcmp(quote_sym->data, "quote") == 0 && arg_list->next && arg_list->next->data) {
         if (is_sym(arg_list->next->data)) {
-          return cast<SCM_Symbol>(arg_list->next->data);
+          return as<SCM_Symbol>(arg_list->next->data);
         }
       }
     }
   } else if (is_sym(arg)) {
-    return cast<SCM_Symbol>(arg);
+    return as<SCM_Symbol>(arg);
   }
   
   return nullptr;
@@ -231,9 +232,9 @@ static void change_read_option_setting(SCM_List *args) {
         // Extract value from possibly quoted form
         SCM *value = current->next->data;
         if (is_pair(value)) {
-          SCM_List *value_list = cast<SCM_List>(value);
+          SCM_List *value_list = as<SCM_List>(value);
           if (value_list->data && is_sym(value_list->data)) {
-            SCM_Symbol *quote_sym = cast<SCM_Symbol>(value_list->data);
+            SCM_Symbol *quote_sym = as<SCM_Symbol>(value_list->data);
             if (strcmp(quote_sym->data, "quote") == 0 && value_list->next && value_list->next->data) {
               value = value_list->next->data;
             }
@@ -274,7 +275,7 @@ SCM *scm_c_read_options_interface(SCM_List *args) {
   if (is_pair(args->data)) {
     // It's a list: apply option setting
     SCM_List *old_setting = get_read_option_setting();
-    change_read_option_setting(cast<SCM_List>(args->data));
+    change_read_option_setting(as<SCM_List>(args->data));
     // Return new setting (not old setting, to match Guile behavior)
     SCM_List *new_setting = get_read_option_setting();
     return new_setting ? wrap(new_setting) : scm_nil();
@@ -299,18 +300,18 @@ SCM *scm_c_read_set(SCM_List *args) {
   
   // Check if it's a quote form: (quote symbol)
   if (is_pair(name_arg)) {
-    SCM_List *name_list = cast<SCM_List>(name_arg);
+    SCM_List *name_list = as<SCM_List>(name_arg);
     if (name_list->data && is_sym(name_list->data)) {
-      SCM_Symbol *quote_sym = cast<SCM_Symbol>(name_list->data);
+      SCM_Symbol *quote_sym = as<SCM_Symbol>(name_list->data);
       if (strcmp(quote_sym->data, "quote") == 0 && name_list->next && name_list->next->data) {
         // It's (quote symbol), extract the symbol
         if (is_sym(name_list->next->data)) {
-          name_sym = cast<SCM_Symbol>(name_list->next->data);
+          name_sym = as<SCM_Symbol>(name_list->next->data);
         }
       }
     }
   } else if (is_sym(name_arg)) {
-    name_sym = cast<SCM_Symbol>(name_arg);
+    name_sym = as<SCM_Symbol>(name_arg);
   }
   
   if (!name_sym) {
@@ -323,9 +324,9 @@ SCM *scm_c_read_set(SCM_List *args) {
   
   // If value is (quote something), extract the something
   if (is_pair(value)) {
-    SCM_List *value_list = cast<SCM_List>(value);
+    SCM_List *value_list = as<SCM_List>(value);
     if (value_list->data && is_sym(value_list->data)) {
-      SCM_Symbol *quote_sym = cast<SCM_Symbol>(value_list->data);
+      SCM_Symbol *quote_sym = as<SCM_Symbol>(value_list->data);
       if (strcmp(quote_sym->data, "quote") == 0 && value_list->next && value_list->next->data) {
         // It's (quote something), use the something as value
         value = value_list->next->data;
@@ -397,7 +398,7 @@ SCM *scm_c_read_enable(SCM_List *args) {
     SCM_List *check = current;
     while (check) {
       if (is_sym(check->data)) {
-        SCM_Symbol *check_sym = cast<SCM_Symbol>(check->data);
+        SCM_Symbol *check_sym = as<SCM_Symbol>(check->data);
         if (strcmp(check_sym->data, enable_sym->data) == 0) {
           found = true;
           break;
@@ -455,7 +456,7 @@ SCM *scm_c_read_disable(SCM_List *args) {
       while (disable_list) {
         SCM_Symbol *disable_sym = extract_symbol(disable_list->data);
         if (disable_sym) {
-          SCM_Symbol *current_sym = cast<SCM_Symbol>(current_item->data);
+          SCM_Symbol *current_sym = as<SCM_Symbol>(current_item->data);
           if (strcmp(current_sym->data, disable_sym->data) == 0) {
             should_disable = true;
             break;

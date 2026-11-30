@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 
 // Helper function to count list length
@@ -31,6 +32,74 @@ static inline bool is_list_exhausted(SCM_List *list) {
 //   - proc: procedure or function to apply
 //   - list1, list2, ...: lists of arguments (must have same length)
 //
+// for-each called as a value: arguments already evaluated.
+//
+// Without this, (for-each ...) inside a procedure made the compiler refuse the
+// whole procedure. Argument nodes are gc_alloc'd, so a continuation captured inside
+// the invoked procedure keeps them alive across re-entry.
+SCM *scm_c_for_each(SCM_List *args) {
+  if (!args || !args->next) {
+    eval_error("for-each: requires at least 2 arguments (procedure and list)");
+    return nullptr;
+  }
+  SCM *proc = args->data;
+  if (!is_proc(proc) && !is_func(proc)) {
+    eval_error("for-each: first argument must be a procedure");
+    return nullptr;
+  }
+  int num_lists = 0;
+  for (SCM_List *t = args->next; t; t = t->next) {
+    num_lists++;
+  }
+  // The walker positions live in a GC block, not on the C++ heap: a continuation
+  // captured inside the invoked procedure re-enters this frame after the call has
+  // returned, and a `new`-allocated array is gone by then (it aborted cont_test_3).
+  SCM_List **lists = (SCM_List **)gc_alloc(GC_LIST, sizeof(SCM_List *) * (size_t)num_lists);
+  int i = 0;
+  for (SCM_List *t = args->next; t; t = t->next, i++) {
+    SCM *v = t->data;
+    if (!is_pair(v) && !is_nil(v)) {
+      eval_error("for-each: list arguments must be lists");
+      return nullptr;
+    }
+    lists[i] = is_nil(v) ? nullptr : as<SCM_List>(v);
+  }
+  for (;;) {
+    for (int k = 0; k < num_lists; k++) {
+      if (!lists[k]) {
+        return scm_none();
+      }
+    }
+    SCM_List call_args;
+    call_args.data = lists[0]->data;
+    SCM_List *prev = &call_args;
+    for (int k = 1; k < num_lists; k++) {
+      SCM_List *node = make_list(lists[k]->data);
+      prev->next = node;
+      prev = node;
+    }
+    prev->next = nullptr;
+    call_args.is_dotted = false;
+    for (int k = 0; k < num_lists; k++) {
+      lists[k] = lists[k]->next;
+    }
+    SCM *r;
+    if (is_func(proc)) {
+      SCM_List call;
+      call.data = proc;
+      call.next = &call_args;
+      call.is_dotted = false;
+      r = eval_with_func(as<SCM_Function>(proc), &call);
+    } else {
+      SCM_Procedure *p = as<SCM_Procedure>(proc);
+      r = apply_procedure_with_values(p->env, p, &call_args);
+    }
+    if (!r) {
+      return nullptr;
+    }
+  }
+}
+
 SCM *eval_for_each(SCM_Environment *env, SCM_List *l) {
   assert(l->next);
   auto f = eval_with_env(env, l->next->data);
@@ -38,10 +107,10 @@ SCM *eval_for_each(SCM_Environment *env, SCM_List *l) {
   
   // Determine argument count based on procedure/function type
   if (is_proc(f)) {
-    auto proc = cast<SCM_Procedure>(f);
+    auto proc = as<SCM_Procedure>(f);
     arg_count = count_list_length(proc->args);
   } else if (is_func(f)) {
-    auto func = cast<SCM_Function>(f);
+    auto func = as<SCM_Function>(f);
     // Count the number of argument lists provided
     int list_count = count_list_length(l->next->next);
     // For variable-arg functions (n_args < 0), use list_count
@@ -74,7 +143,7 @@ SCM *eval_for_each(SCM_Environment *env, SCM_List *l) {
       eval_error("for-each: argument %d must be a list", i + 1);
       return nullptr;
     }
-    arg_lists[i] = is_nil(evaluated_list) ? nullptr : cast<SCM_List>(evaluated_list);
+    arg_lists[i] = is_nil(evaluated_list) ? nullptr : as<SCM_List>(evaluated_list);
     l = l->next;
   }
 

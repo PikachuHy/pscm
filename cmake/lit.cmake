@@ -142,6 +142,18 @@ function(get_pscm_lit_path base_dir file_name)
   set(${file_name} ${lit_file_name} PARENT_SCOPE)
 
   get_property(PSCM_LIT_BASE_DIR GLOBAL PROPERTY PSCM_LIT_BASE_DIR)
+  # Unless the caller forbids it, honour a user-supplied lit driver. This lets
+  # a machine use its own `lit` install instead of the generated wrapper.
+  if (NOT DEFINED PSCM_EXTERNAL_LIT)
+    set(PSCM_EXTERNAL_LIT "" CACHE FILEPATH
+        "Path to an external lit driver to use instead of the generated pscm-lit wrapper")
+  endif()
+  if (ARG_ALLOW_EXTERNAL AND NOT "${PSCM_EXTERNAL_LIT}" STREQUAL "")
+    set(${base_dir} "" PARENT_SCOPE)
+    set(${file_name} "${PSCM_EXTERNAL_LIT}" PARENT_SCOPE)
+    return()
+  endif()
+
   if (NOT "${PSCM_LIT_BASE_DIR}" STREQUAL "")
     set(${base_dir} ${PSCM_LIT_BASE_DIR} PARENT_SCOPE)
   endif()
@@ -206,7 +218,7 @@ endfunction()
 
 # A function to add a set of lit test suites to be driven through 'check-*' targets.
 function(pscm_add_lit_testsuite target comment)
-  cmake_parse_arguments(ARG "EXCLUDE_FROM_CHECK_ALL" "" "PARAMS;DEPENDS;ARGS" ${ARGN})
+  cmake_parse_arguments(ARG "EXCLUDE_FROM_CHECK_ALL;EXCLUDE_FROM_CTEST" "" "PARAMS;DEPENDS;ARGS" ${ARGN})
 
   # EXCLUDE_FROM_ALL excludes the test ${target} out of check-all.
   if(NOT ARG_EXCLUDE_FROM_CHECK_ALL)
@@ -227,5 +239,41 @@ function(pscm_add_lit_testsuite target comment)
     DEPENDS ${ARG_DEPENDS}
     ARGS ${ARG_ARGS}
     )
+
+  # Also expose the suite to ctest. Without this the lit suites were only
+  # reachable through the non-default `check-*` targets, so `ctest` (and the
+  # CI job that runs it) never executed the bulk of the regression tests.
+  if (ARG_UNPARSED_ARGUMENTS AND NOT ARG_EXCLUDE_FROM_CTEST)
+    get_pscm_lit_path(_lit_base_dir _lit_file_name ALLOW_EXTERNAL)
+    set(_ctest_args -v)
+    if (NOT CMAKE_CFG_INTDIR STREQUAL ".")
+      list(APPEND _ctest_args --param build_mode=${CMAKE_CFG_INTDIR})
+    endif ()
+    foreach(param ${ARG_PARAMS})
+      list(APPEND _ctest_args --param ${param})
+    endforeach()
+
+    set(_lit_invocations)
+    foreach(suite_dir ${ARG_UNPARSED_ARGUMENTS})
+      list(APPEND _lit_invocations
+        COMMAND ${CMAKE_COMMAND} -E env
+                "PYTHONPATH=${PSCM_SOURCE_DIR}/src/lit"
+                ${Python3_EXECUTABLE} ${_lit_base_dir}/${_lit_file_name}
+                ${_ctest_args} ${suite_dir})
+    endforeach()
+
+    add_test(NAME ${target} ${_lit_invocations})
+    if (ARG_DEPENDS)
+      set(_dep_targets)
+      foreach(dep ${ARG_DEPENDS})
+        if (TARGET ${dep})
+          list(APPEND _dep_targets ${dep})
+        endif()
+      endforeach()
+      if (_dep_targets)
+        add_dependencies(${target} ${_dep_targets})
+      endif()
+    endif()
+  endif()
 endfunction()
 

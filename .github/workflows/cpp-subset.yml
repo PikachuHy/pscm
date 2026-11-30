@@ -1,0 +1,44 @@
+name: C++ Subset
+
+# The runtime replays continuations by copying raw C stack bytes and
+# longjmp'ing into them, which rules out C++ exceptions, destructor-bearing
+# locals and RTTI in the evaluation core. This job keeps that invariant
+# enforced instead of relying on reviewers to remember it.
+#
+# See tools/check_cpp_subset.sh for the reasoning behind each rule.
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+
+jobs:
+  subset:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check evaluation core
+        run: ./tools/check_cpp_subset.sh
+
+      - name: Report occurrences outside the hot path
+        if: always()
+        run: ./tools/check_cpp_subset.sh --all
+
+  # Memory-safety job. The interpreter stores raw pointers in GC-managed
+  # structs and copies the C stack for continuations, so mistakes in that
+  # machinery are invisible in ordinary runs and surface much later as a wrong
+  # value or a crash. See tools/run_asan.sh.
+  asan:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Build and run corpus under AddressSanitizer
+        run: ./tools/run_asan.sh

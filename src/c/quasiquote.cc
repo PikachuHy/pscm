@@ -1,5 +1,6 @@
 #include "error.h"
 #include "pscm.h"
+#include "runtime.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,9 +26,9 @@ static bool is_unquote_form(SCM *expr) {
   if (!is_pair(expr)) {
     return false;
   }
-  SCM_List *l = cast<SCM_List>(expr);
+  SCM_List *l = as<SCM_List>(expr);
   if (l->data && is_sym(l->data)) {
-    SCM_Symbol *sym = cast<SCM_Symbol>(l->data);
+    SCM_Symbol *sym = as<SCM_Symbol>(l->data);
     return strcmp(sym->data, "unquote") == 0;
   }
   return false;
@@ -38,9 +39,9 @@ static bool is_unquote_splicing_form(SCM *expr) {
   if (!is_pair(expr)) {
     return false;
   }
-  SCM_List *l = cast<SCM_List>(expr);
+  SCM_List *l = as<SCM_List>(expr);
   if (l->data && is_sym(l->data)) {
-    SCM_Symbol *sym = cast<SCM_Symbol>(l->data);
+    SCM_Symbol *sym = as<SCM_Symbol>(l->data);
     return strcmp(sym->data, "unquote-splicing") == 0;
   }
   return false;
@@ -51,9 +52,9 @@ static bool is_quasiquote_form(SCM *expr) {
   if (!is_pair(expr)) {
     return false;
   }
-  SCM_List *l = cast<SCM_List>(expr);
+  SCM_List *l = as<SCM_List>(expr);
   if (l->data && is_sym(l->data)) {
-    SCM_Symbol *sym = cast<SCM_Symbol>(l->data);
+    SCM_Symbol *sym = as<SCM_Symbol>(l->data);
     return strcmp(sym->data, "quasiquote") == 0;
   }
   return false;
@@ -64,7 +65,7 @@ static SCM *get_form_arg(SCM *form) {
   if (!is_pair(form)) {
     return nullptr;
   }
-  SCM_List *l = cast<SCM_List>(form);
+  SCM_List *l = as<SCM_List>(form);
   if (l->next) {
     return l->next->data;
   }
@@ -76,7 +77,7 @@ static SCM *get_list_rest(SCM *list_expr) {
   if (!is_pair(list_expr)) {
     return scm_nil();
   }
-  SCM_List *l = cast<SCM_List>(list_expr);
+  SCM_List *l = as<SCM_List>(list_expr);
   if (l->next) {
     return wrap(l->next);
   }
@@ -94,7 +95,7 @@ static SCM *append_two_lists(SCM *list1, SCM *list2) {
   }
   
   // Copy list1
-  SCM_List *l1 = cast<SCM_List>(list1);
+  SCM_List *l1 = as<SCM_List>(list1);
   SCM_List dummy = make_list_dummy();
   SCM_List *tail = &dummy;
   
@@ -144,7 +145,7 @@ static SCM *append_two_lists(SCM *list1, SCM *list2) {
   
   // Append list2
   if (is_pair(list2)) {
-    SCM_List *l2 = cast<SCM_List>(list2);
+    SCM_List *l2 = as<SCM_List>(list2);
     SCM_List *current2 = l2;
     
     while (current2) {
@@ -213,7 +214,7 @@ static SCM *quasi(SCM_Environment *env, SCM *p, int depth) {
   
   // 2. Handle ((unquote-splicing ...) . rest)
   if (is_pair(p)) {
-    SCM_List *p_list = cast<SCM_List>(p);
+    SCM_List *p_list = as<SCM_List>(p);
     if (is_pair(p_list->data) && is_unquote_splicing_form(p_list->data)) {
       SCM *arg = get_form_arg(p_list->data);
       if (!arg) {
@@ -261,7 +262,7 @@ static SCM *quasi(SCM_Environment *env, SCM *p, int depth) {
           } else {
             // If expanded_cdr is not a list, create a dotted pair
             // Copy all elements from list, then create dotted pair with expanded_cdr
-            SCM_List *l = cast<SCM_List>(list);
+            SCM_List *l = as<SCM_List>(list);
             SCM_List dummy = make_list_dummy();
             SCM_List *tail = &dummy;
             
@@ -322,7 +323,7 @@ static SCM *quasi(SCM_Environment *env, SCM *p, int depth) {
   
   // 4. Handle (p . q) - pair
   if (is_pair(p)) {
-    SCM_List *p_list = cast<SCM_List>(p);
+    SCM_List *p_list = as<SCM_List>(p);
     SCM *car_val = p_list->data;
     SCM *cdr_val = get_list_rest(p);
     
@@ -349,7 +350,7 @@ static SCM *quasi(SCM_Environment *env, SCM *p, int depth) {
   
   // 5. Handle vectors: #(x ...)
   if (is_vector(p)) {
-    SCM_Vector *vec = cast<SCM_Vector>(p);
+    SCM_Vector *vec = as<SCM_Vector>(p);
     // Convert vector to list and process
     SCM_List dummy = make_list_dummy();
     SCM_List *tail = &dummy;

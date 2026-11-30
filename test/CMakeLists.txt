@@ -1,4 +1,11 @@
 enable_testing()
+
+# These suites are fast (the whole run is ~15s serially), but under heavy
+# parallel -j on a loaded machine the longer R4RS/R5RS conformance scripts can
+# be starved long enough that ctest reports "Subprocess killed". A generous
+# per-test timeout keeps that from being mistaken for a real failure.
+set(CTEST_TEST_TIMEOUT 300)
+
 add_subdirectory(unit)
 add_subdirectory(cont)
 add_subdirectory(core)
@@ -249,8 +256,9 @@ add_test(
     COMMAND $<TARGET_FILE:pscm_cc> --test load_all.scm
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/module/texmacs
 )
-set_tests_properties(load_all PROPERTIES
-  PASS_REGULAR_EXPRESSION "ALL-LOADED")
+# No PASS_REGULAR_EXPRESSION here on purpose: the driver now exits non-zero
+# when any file fails to load, so the exit status is the real signal. Matching
+# on the "ALL-LOADED" banner hid the fact that every file was failing.
 
 add_test(
     NAME cross_module_loading
@@ -259,3 +267,39 @@ add_test(
 )
 set_tests_properties(cross_module_loading PROPERTIES
   PASS_REGULAR_EXPRESSION "CROSS-MODULE-PASS")
+
+# ---------------------------------------------------------------------------
+# call/cc semantics, pinned to Guile's observable behaviour.
+#
+# Each case in cc_regress/ has a .expected file produced by running it under
+# Guile. Registering them individually makes a regression name the exact case
+# that broke, rather than reporting one opaque aggregate failure.
+# ---------------------------------------------------------------------------
+file(GLOB CC_REGRESS_CASES CONFIGURE_DEPENDS
+     ${CMAKE_CURRENT_SOURCE_DIR}/../cc_regress/*.scm)
+foreach(cc_case ${CC_REGRESS_CASES})
+  get_filename_component(cc_name ${cc_case} NAME_WE)
+  add_test(
+    NAME callcc_${cc_name}
+    COMMAND ${CMAKE_COMMAND}
+            -DPSCM=$<TARGET_FILE:pscm_cc>
+            -DCASE=${cc_case}
+            -DEXPECTED=${CMAKE_CURRENT_SOURCE_DIR}/../cc_regress/${cc_name}.expected
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/run_case_vs_expected.cmake
+  )
+endforeach()
+
+# ---------------------------------------------------------------------------
+# Enforce the C++ subset the runtime can support.
+#
+# The evaluation core copies the raw C stack and longjmps into it to replay
+# continuations, which rules out C++ exceptions, destructor-bearing locals and
+# RTTI there. tools/check_cpp_subset.sh explains each rule.
+# ---------------------------------------------------------------------------
+find_program(BASH_PROGRAM bash)
+if(BASH_PROGRAM)
+  add_test(
+    NAME cpp_subset
+    COMMAND ${BASH_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_cpp_subset.sh
+  )
+endif()

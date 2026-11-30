@@ -1,5 +1,12 @@
 # Production Readiness Roadmap: TeXmacs Compatibility
 
+> **⚠ Baseline corrected (2026-11-24):** The "achieved" figures below were
+> produced by test harnesses that could not fail (see
+> `2026-11-24-test-measurement-audit.md`). The real baseline is 46/51 ctest
+> tests passing with 5 genuine module-system failures, and no verified
+> TeXmacs loading success. The phase plan and exit criteria remain useful;
+> the "Current Baseline" section does not.
+
 **Date**: 2026-05-05
 **Goal**: Make pscm a production-grade Guile 1.8 drop-in replacement for TeXmacs, covering all 663 Scheme files.
 

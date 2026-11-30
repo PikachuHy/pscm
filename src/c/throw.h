@@ -43,6 +43,9 @@ SCM *scm_c_catch_scheme(SCM_List *args);
 // Scheme-callable throw function
 SCM *scm_c_throw_scheme(SCM_List *args);
 
+// (error message irritant ...)
+SCM *scm_c_error_scheme(SCM_List *args);
+
 // Initialize throw system
 void init_throw();
 

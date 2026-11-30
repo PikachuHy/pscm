@@ -7,7 +7,7 @@
 ;; CHECK: first
 result
 
-;; CHECK: ()
+;; CHECK-NOT: ()
 (gc)
 
 ;; CHECK: second

@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 
 
@@ -21,16 +22,12 @@ SCM *eval_delay(SCM_Environment *env, SCM_List *l) {
   SCM *thunk = wrap(proc);
 
   // Create the promise object
-  SCM_Promise *promise = (SCM_Promise *)gc_alloc(GC_PROMISE, sizeof(SCM_Promise));
+  SCM_Promise *promise = gc_new<SCM_Promise>(GC_PROMISE);
   promise->thunk = thunk;
   promise->value = nullptr;
   promise->is_forced = false;
 
-  SCM *ret = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  ret->type = SCM::PROMISE;
-  ret->value = promise;
-  ret->source_loc = nullptr;
-
+  SCM *ret = wrap((SCM_Promise *)promise);
   return ret;
 }
 
@@ -58,7 +55,7 @@ SCM *scm_c_force(SCM *promise_scm) {
     return nullptr;
   }
 
-  SCM_Promise *promise = cast<SCM_Promise>(promise_scm);
+  SCM_Promise *promise = as<SCM_Promise>(promise_scm);
 
   // Fast path: already forced
   if (promise->is_forced) {
@@ -77,13 +74,13 @@ SCM *scm_c_force(SCM *promise_scm) {
   // implementation.
   SCM *result = nullptr;
   if (is_proc(thunk)) {
-    SCM_Procedure *proc = cast<SCM_Procedure>(thunk);
+    SCM_Procedure *proc = as<SCM_Procedure>(thunk);
     // Call procedure with no arguments in the environment where it was created
     SCM_List *no_args = nullptr;
     SCM_Environment *proc_env = proc->env ? proc->env : &g_env;
     result = apply_procedure(proc_env, proc, no_args);
   } else if (is_func(thunk)) {
-    SCM_Function *func = cast<SCM_Function>(thunk);
+    SCM_Function *func = as<SCM_Function>(thunk);
     // Build a call list: (thunk)
     SCM_List call;
     call.data = thunk;

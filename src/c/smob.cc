@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 #include "smob.h"
 #include <string.h>
@@ -17,7 +18,7 @@ static SCM *default_smob_mark(SCM *smob) {
 
 static size_t default_smob_free(SCM *smob) {
   // Default free function: free external data if size > 0
-  SCM_Smob *s = cast<SCM_Smob>(smob);
+  SCM_Smob *s = as<SCM_Smob>(smob);
   long num = get_smob_num(s->tag);
   
   if (g_smobs[num].size > 0 && s->data) {
@@ -31,7 +32,7 @@ static size_t default_smob_free(SCM *smob) {
 // Default print function (exported for use in print.cc)
 // Compatible with Guile 1.8 signature: (SCM obj, SCM port, scm_print_state *pstate)
 void default_smob_print(SCM *smob, SCM *port, scm_print_state *pstate) {
-  SCM_Smob *s = cast<SCM_Smob>(smob);
+  SCM_Smob *s = as<SCM_Smob>(smob);
   long num = get_smob_num(s->tag);
   const char *name = g_smobs[num].name ? g_smobs[num].name : "smob";
   
@@ -154,18 +155,14 @@ SCM *scm_make_smob(long tag, void *data) {
     return scm_none();
   }
   
-  auto smob = (SCM_Smob *)gc_alloc(GC_SMOB, sizeof(SCM_Smob));
+  auto smob = gc_new<SCM_Smob>(GC_SMOB);
   smob->tag = tag;
   smob->data = data;
   smob->data2 = 0;
   smob->data3 = 0;
   smob->flags = 0;
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::SMOB;
-  scm->value = smob;
-  scm->source_loc = nullptr;
-  
+  SCM *scm = wrap((SCM_Smob *)smob);
   return scm;
 }
 
@@ -177,18 +174,14 @@ SCM *scm_make_smob_with_data(long tag, int64_t data) {
     return scm_none();
   }
   
-  auto smob = (SCM_Smob *)gc_alloc(GC_SMOB, sizeof(SCM_Smob));
+  auto smob = gc_new<SCM_Smob>(GC_SMOB);
   smob->tag = tag;
   smob->data = (void *)(intptr_t)data;  // Store value in pointer
   smob->data2 = 0;
   smob->data3 = 0;
   smob->flags = 0;
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::SMOB;
-  scm->value = smob;
-  scm->source_loc = nullptr;
-  
+  SCM *scm = wrap((SCM_Smob *)smob);
   return scm;
 }
 
@@ -200,18 +193,14 @@ SCM *scm_make_smob_with_data2(long tag, int64_t data1, int64_t data2) {
     return scm_none();
   }
   
-  auto smob = (SCM_Smob *)gc_alloc(GC_SMOB, sizeof(SCM_Smob));
+  auto smob = gc_new<SCM_Smob>(GC_SMOB);
   smob->tag = tag;
   smob->data = (void *)(intptr_t)data1;
   smob->data2 = data2;
   smob->data3 = 0;
   smob->flags = 0;
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::SMOB;
-  scm->value = smob;
-  scm->source_loc = nullptr;
-  
+  SCM *scm = wrap((SCM_Smob *)smob);
   return scm;
 }
 
@@ -223,18 +212,14 @@ SCM *scm_make_smob_with_data3(long tag, int64_t data1, int64_t data2, int64_t da
     return scm_none();
   }
   
-  auto smob = (SCM_Smob *)gc_alloc(GC_SMOB, sizeof(SCM_Smob));
+  auto smob = gc_new<SCM_Smob>(GC_SMOB);
   smob->tag = tag;
   smob->data = (void *)(intptr_t)data1;
   smob->data2 = data2;
   smob->data3 = data3;
   smob->flags = 0;
   
-  SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  scm->type = SCM::SMOB;
-  scm->value = smob;
-  scm->source_loc = nullptr;
-  
+  SCM *scm = wrap((SCM_Smob *)smob);
   return scm;
 }
 
@@ -244,7 +229,7 @@ void *scm_smob_data(SCM *smob) {
     eval_error("scm-smob-data: expected smob");
     return nullptr;
   }
-  SCM_Smob *s = cast<SCM_Smob>(smob);
+  SCM_Smob *s = as<SCM_Smob>(smob);
   return s->data;
 }
 
@@ -253,7 +238,7 @@ int64_t scm_smob_data2(SCM *smob) {
     eval_error("scm-smob-data2: expected smob");
     return 0;
   }
-  SCM_Smob *s = cast<SCM_Smob>(smob);
+  SCM_Smob *s = as<SCM_Smob>(smob);
   return s->data2;
 }
 
@@ -262,7 +247,7 @@ int64_t scm_smob_data3(SCM *smob) {
     eval_error("scm-smob-data3: expected smob");
     return 0;
   }
-  SCM_Smob *s = cast<SCM_Smob>(smob);
+  SCM_Smob *s = as<SCM_Smob>(smob);
   return s->data3;
 }
 
@@ -271,7 +256,7 @@ int64_t scm_smob_flags(SCM *smob) {
     eval_error("scm-smob-flags: expected smob");
     return 0;
   }
-  SCM_Smob *s = cast<SCM_Smob>(smob);
+  SCM_Smob *s = as<SCM_Smob>(smob);
   return s->flags;
 }
 
@@ -281,7 +266,7 @@ void scm_set_smob_data(SCM *smob, void *data) {
     eval_error("scm-set-smob-data: expected smob");
     return;
   }
-  SCM_Smob *s = cast<SCM_Smob>(smob);
+  SCM_Smob *s = as<SCM_Smob>(smob);
   s->data = data;
 }
 
@@ -290,7 +275,7 @@ void scm_set_smob_data2(SCM *smob, int64_t data) {
     eval_error("scm-set-smob-data2: expected smob");
     return;
   }
-  SCM_Smob *s = cast<SCM_Smob>(smob);
+  SCM_Smob *s = as<SCM_Smob>(smob);
   s->data2 = data;
 }
 
@@ -299,7 +284,7 @@ void scm_set_smob_data3(SCM *smob, int64_t data) {
     eval_error("scm-set-smob-data3: expected smob");
     return;
   }
-  SCM_Smob *s = cast<SCM_Smob>(smob);
+  SCM_Smob *s = as<SCM_Smob>(smob);
   s->data3 = data;
 }
 
@@ -308,7 +293,7 @@ void scm_set_smob_flags(SCM *smob, int64_t flags) {
     eval_error("scm-set-smob-flags: expected smob");
     return;
   }
-  SCM_Smob *s = cast<SCM_Smob>(smob);
+  SCM_Smob *s = as<SCM_Smob>(smob);
   s->flags = flags;
 }
 
@@ -340,7 +325,7 @@ SCM *scm_c_make_smob_type(SCM *name, SCM *size) {
     return scm_none();
   }
   
-  SCM_String *name_str = cast<SCM_String>(name);
+  SCM_String *name_str = as<SCM_String>(name);
   int64_t size_val = ptr_to_num(size);
   
   // Create null-terminated string for name
@@ -350,11 +335,7 @@ SCM *scm_c_make_smob_type(SCM *name, SCM *size) {
   
   long tag = scm_make_smob_type(name_cstr, (size_t)size_val);
   
-  SCM *result = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  result->type = SCM::NUM;
-  result->value = (void *)(intptr_t)tag;
-  result->source_loc = nullptr;
-  
+  SCM *result = make_int((int64_t)tag);
   return result;
 }
 
@@ -385,7 +366,7 @@ SCM *scm_c_smob_data(SCM *smob) {
     return scm_none();
   }
   
-  SCM_Smob *s = cast<SCM_Smob>(smob);
+  SCM_Smob *s = as<SCM_Smob>(smob);
   SCM_SmobDescriptor *desc = scm_get_smob_descriptor(s->tag);
   
   if (desc && desc->size > 0) {
@@ -395,10 +376,7 @@ SCM *scm_c_smob_data(SCM *smob) {
   } else {
     // For size=0 smobs, return the stored value
     int64_t val = (int64_t)(intptr_t)s->data;
-    SCM *result = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-    result->type = SCM::NUM;
-    result->value = (void *)(intptr_t)val;
-    result->source_loc = nullptr;
+    SCM *result = make_int((int64_t)val);
     return result;
   }
 }

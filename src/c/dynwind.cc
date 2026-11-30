@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -105,12 +106,12 @@ SCM_List *unwind_wind_chain(SCM_List *target) {
   while (to_unwind) {
     SCM *entry = to_unwind->data;
     if (is_pair(entry)) {
-      SCM_List *pair = cast<SCM_List>(entry);
+      SCM_List *pair = as<SCM_List>(entry);
       if (pair->next && pair->next->data) {
         // Call out_guard
         SCM *out_guard = pair->next->data;
         if (is_proc(out_guard)) {
-          auto proc = cast<SCM_Procedure>(out_guard);
+          auto proc = as<SCM_Procedure>(out_guard);
           apply_procedure(&g_env, proc, nullptr);
         }
       }
@@ -155,12 +156,12 @@ void rewind_wind_chain(SCM_List *common, SCM_List *target) {
   while (to_rewind) {
     SCM *entry = to_rewind->data;
     if (is_pair(entry)) {
-      SCM_List *pair = cast<SCM_List>(entry);
+      SCM_List *pair = as<SCM_List>(entry);
       if (pair->data) {
         // Call in_guard
         SCM *in_guard = pair->data;
         if (is_proc(in_guard)) {
-          auto proc = cast<SCM_Procedure>(in_guard);
+          auto proc = as<SCM_Procedure>(in_guard);
           apply_procedure(&g_env, proc, nullptr);
         }
       }
@@ -190,7 +191,7 @@ SCM *eval_dynamic_wind(SCM_Environment *env, SCM_List *l) {
   }
   
   // Call in_guard
-  auto in_guard_proc = cast<SCM_Procedure>(in_guard_val);
+  auto in_guard_proc = as<SCM_Procedure>(in_guard_val);
   apply_procedure(env, in_guard_proc, nullptr);
   
   // Create wind entry: (in_guard . out_guard)
@@ -205,14 +206,14 @@ SCM *eval_dynamic_wind(SCM_Environment *env, SCM_List *l) {
   g_wind_chain = new_wind_entry;
   
   // Call thunk
-  auto thunk_proc = cast<SCM_Procedure>(thunk_val);
+  auto thunk_proc = as<SCM_Procedure>(thunk_val);
   SCM *result = apply_procedure(env, thunk_proc, nullptr);
   
   // Restore old wind chain
   g_wind_chain = old_wind_chain;
   
   // Call out_guard
-  auto out_guard_proc = cast<SCM_Procedure>(out_guard_val);
+  auto out_guard_proc = as<SCM_Procedure>(out_guard_val);
   apply_procedure(env, out_guard_proc, nullptr);
   
   return result;

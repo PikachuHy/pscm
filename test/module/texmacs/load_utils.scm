@@ -1,17 +1,34 @@
 ;; Utils-wide loading driver for TeXmacs.
 
-(set! %load-path (cons "/Users/pikachu/pr/texmacs/TeXmacs/progs" %load-path))
-(set! %load-path (cons "/Users/pikachu/pr/texmacs/TeXmacs/fonts" %load-path))
+;; --- TeXmacs source location -------------------------------------------
+;; The TeXmacs source tree is not vendored with pscm. Point TEXMACS_PATH at
+;; it (the directory containing progs/ and fonts/) to run these checks.
+;; Without it we SKIP rather than report a vacuous pass: these harnesses
+;; previously caught every load error and printed a success banner anyway,
+;; so e.g. load_all printed "ALL-LOADED" while all 703 files failed.
+(set! tm-root (getenv "TEXMACS_PATH"))
+(if (not tm-root)
+    (begin
+      (display "SKIP: TEXMACS_PATH is not set\n")
+      (exit 0)))
+(set! tm-progs (string-append tm-root "/progs"))
+(set! tm-fonts (string-append tm-root "/fonts"))
+(set! tm-pscm-tests (getenv "PSCM_TEXMACS_TEST_DIR"))
+(set! %load-path (cons tm-progs %load-path))
+(set! %load-path (cons tm-fonts %load-path))
 
 ;; Define bp, try-load and utils-files BEFORE loading kernel, so these
 ;; bindings live in load-kernel-module and survive module changes.
-(define bp "/Users/pikachu/pr/texmacs/TeXmacs/progs/")
+(define bp (string-append tm-progs "/"))
 
+(define load-ok 0)
+(define load-fail 0)
 (define (try-load path)
   (display "Loading ") (display path) (newline)
   (catch #t
-    (lambda () (load path))
+    (lambda () (load path) (set! load-ok (+ load-ok 1)))
     (lambda (key . args)
+      (set! load-fail (+ load-fail 1))
       (display "  ERROR: ") (display key)
       (display " ") (display args) (newline))))
 
@@ -66,9 +83,11 @@
     "utils/test/test-latex-export.scm"))
 
 ;; Load kernel stubs and init chain (restores module on exit)
-(load "/Users/pikachu/pr/pscm/test/module/texmacs/load_kernel.scm")
+(load (string-append tm-pscm-tests "/load_kernel.scm"))
 
 ;; Load all utils files
 (for-each (lambda (f) (try-load (string-append bp f))) utils-files)
 
-(display "UTILS-LOADED") (newline)
+(display "UTILS-LOADED ok=") (display load-ok)
+(display " failed=") (display load-fail) (newline)
+(if (> load-fail 0) (exit 1))

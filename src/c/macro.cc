@@ -1,8 +1,49 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 
 // Helper function to expand a macro call
 SCM *expand_macro_call(SCM_Environment *env, SCM_Macro *macro, SCM_List *args, SCM *original_call) {
+  // A memoizing macro -- procedure->memoizing-macro -- takes the whole expression and an
+  // environment, and returns the code to run in its place. That is Guile's SCM_MACRO_TYPE 2
+  // protocol (libguile/eval.c:691), which is what psyntax installs its expanders through.
+  //
+  // define-macro's type 0 binds the call's arguments to the transformer's parameters instead,
+  // which is why the two need separate paths: a type-2 transformer must see the call as a
+  // list, not its arguments one by one.
+  if (macro->type == 2) {
+    // Pass the call as (name arg ...), with the head still a symbol.
+    //
+    // Guile hands a type-2 transformer the expression the reader produced, and defmacro does
+    // (apply f (cdr exp)). original_call is that expression when it has not been rewritten
+    // yet; expand_macro_call is called both before and after the head is replaced, so check
+    // the head and rebuild it from the macro's name when it is no longer a symbol.
+    SCM *call = original_call;
+    if (!call || !is_pair(call) || !is_sym(as<SCM_List>(call)->data)) {
+      SCM_List rebuilt;
+      rebuilt.data = macro->name ? wrap(macro->name) : scm_nil();
+      rebuilt.next = args;
+      rebuilt.is_dotted = false;
+      call = wrap(&rebuilt);
+      SCM_List call_args[2];
+      call_args[0].data = call;
+      call_args[0].next = &call_args[1];
+      call_args[0].is_dotted = false;
+      call_args[1].data = scm_bool_true();  // environments are not first-class here
+      call_args[1].next = nullptr;
+      call_args[1].is_dotted = false;
+      return apply_procedure_with_values(macro->env, macro->transformer, &call_args[0]);
+    }
+    SCM_List call_args[2];
+    call_args[0].data = call;
+    call_args[0].next = &call_args[1];
+    call_args[0].is_dotted = false;
+    call_args[1].data = scm_bool_true();
+    call_args[1].next = nullptr;
+    call_args[1].is_dotted = false;
+    return apply_procedure_with_values(macro->env, macro->transformer, &call_args[0]);
+  }
+
   // Create macro environment (use macro's definition environment)
   SCM_Environment *macro_env = make_env(macro->env);
 
@@ -28,7 +69,7 @@ SCM *expand_macro_call(SCM_Environment *env, SCM_Macro *macro, SCM_List *args, S
     // Check if last parameter is marked as dotted (rest parameter)
     if (last_param->is_dotted && is_sym(last_param->data)) {
       has_rest_param = true;
-      rest_param_sym = cast<SCM_Symbol>(last_param->data);
+      rest_param_sym = as<SCM_Symbol>(last_param->data);
       penultimate_param = penultimate;
       only_rest_param = (penultimate == nullptr);  // Only rest param if no penultimate
     }
@@ -64,7 +105,7 @@ SCM *expand_macro_call(SCM_Environment *env, SCM_Macro *macro, SCM_List *args, S
       if (has_rest_param && current_param == penultimate_param) {
         // Bind the penultimate parameter
         assert(is_sym(current_param->data));
-        auto param_sym = cast<SCM_Symbol>(current_param->data);
+        auto param_sym = as<SCM_Symbol>(current_param->data);
         // Pass the argument as-is (syntax object), not evaluated
         scm_env_insert(macro_env, param_sym, actual_args->data, /*search_parent=*/false);
         if (debug_enabled) {
@@ -111,7 +152,7 @@ SCM *expand_macro_call(SCM_Environment *env, SCM_Macro *macro, SCM_List *args, S
         eval_error("macro: malformed parameter in lambda list (expected symbol)");
         return nullptr;
       }
-      auto param_sym = cast<SCM_Symbol>(current_param->data);
+      auto param_sym = as<SCM_Symbol>(current_param->data);
       // Pass the argument as-is (syntax object), not evaluated
       scm_env_insert(macro_env, param_sym, actual_args->data, /*search_parent=*/false);
       if (debug_enabled) {
@@ -174,19 +215,19 @@ SCM *expand_macros(SCM_Environment *env, SCM *ast) {
     return ast; // Atoms don't need expansion
   }
 
-  SCM_List *l = cast<SCM_List>(ast);
+  SCM_List *l = as<SCM_List>(ast);
   if (!l || !l->data) {
     return ast;
   }
 
   // Check if this is a macro call
   if (is_sym(l->data)) {
-    SCM_Symbol *sym = cast<SCM_Symbol>(l->data);
+    SCM_Symbol *sym = as<SCM_Symbol>(l->data);
     SCM *val = scm_env_exist(env, sym);
 
     if (val && is_macro(val)) {
       // Found a macro, expand it
-      SCM_Macro *macro = cast<SCM_Macro>(val);
+      SCM_Macro *macro = as<SCM_Macro>(val);
       SCM *expanded = expand_macro_call(env, macro, l->next, ast);
       
       // Basic safety check: if expansion failed, return original
@@ -230,9 +271,7 @@ SCM *expand_macros(SCM_Environment *env, SCM *ast) {
   }
 
   if (dummy.next) {
-    SCM *scm = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-    scm->type = SCM::LIST;
-    scm->value = dummy.next;
+    SCM *scm = wrap((SCM_List *)dummy.next);
     scm->source_loc = nullptr;  // Initialize to nullptr
     // Copy source location from original list
     copy_source_location(scm, ast);
@@ -251,7 +290,7 @@ SCM *eval_define_macro(SCM_Environment *env, SCM_List *l) {
 
   if (is_sym(l->next->data)) {
     // (define-macro name transformer)
-    SCM_Symbol *name = cast<SCM_Symbol>(l->next->data);
+    SCM_Symbol *name = as<SCM_Symbol>(l->next->data);
     if (!l->next->next) {
       eval_error("define-macro: missing transformer");
     }
@@ -261,20 +300,21 @@ SCM *eval_define_macro(SCM_Environment *env, SCM_List *l) {
       eval_error("define-macro: transformer must be a procedure");
     }
 
-    SCM_Macro *macro = (SCM_Macro *)gc_alloc(GC_MACRO, sizeof(SCM_Macro));
+    SCM_Macro *macro = gc_new<SCM_Macro>(GC_MACRO);
     macro->name = name;
-    macro->transformer = cast<SCM_Procedure>(transformer);
+    macro->transformer = as<SCM_Procedure>(transformer);
     macro->env = env;
 
     SCM *macro_scm = wrap(macro);
+    pscm_note_macro_defined();
 
     // Module-aware insertion: check module first (module-aware env has
     // a parent chain, so env->parent alone doesn't distinguish module
     // scope from lambda scope).
     SCM *current_mod = scm_current_module();
     if (current_mod && is_module(current_mod) && current_mod != g_root_module) {
-      SCM_Module *module = cast<SCM_Module>(current_mod);
-      scm_c_hash_set_eq(wrap(module->obarray), wrap(name), macro_scm);
+      SCM_Module *module = as<SCM_Module>(current_mod);
+      module_bind(module, name, macro_scm);
     } else if (env->parent) {
       scm_env_insert(env, name, macro_scm);
     } else {
@@ -298,35 +338,40 @@ SCM *eval_define_macro(SCM_Environment *env, SCM_List *l) {
   if (!is_pair(l->next->data)) {
     eval_error("define-macro: invalid macro definition");
   }
-  SCM_List *proc_sig = cast<SCM_List>(l->next->data);
+  SCM_List *proc_sig = as<SCM_List>(l->next->data);
   if (!is_sym(proc_sig->data)) {
     eval_error("define-macro: macro name must be a symbol");
   }
-  SCM_Symbol *name = cast<SCM_Symbol>(proc_sig->data);
+  SCM_Symbol *name = as<SCM_Symbol>(proc_sig->data);
 
-  // Check if proc_sig->next is a single symbol (rest parameter like (test . args))
-  // In this case, we need to convert it to a dotted pair structure
+  // proc_sig->next is the parameter list as the reader produced it, already
+  // carrying the is_dotted marker for a rest parameter. It must be passed
+  // through untouched.
+  //
+  // This used to force is_dotted on whenever the list was a single symbol,
+  // intending to accept `(define-macro (name . args) ...)`. But `(name args)`
+  // and `(name . args)` collapse to the same shape here -- one node holding a
+  // symbol -- and the reader has already distinguished them via is_dotted.
+  // Overriding it turned every one-parameter macro into a rest-argument macro,
+  // so `,e` spliced in a list wrapping the argument and
+  // `(twice (set! n (+ n 1)))` expanded to (begin ((set! ...)) ((set! ...))).
   SCM_List *args_list = proc_sig->next;
-  if (args_list && is_sym(args_list->data) && !args_list->next) {
-    // This is a rest parameter: (test . args) -> args_list is just (args)
-    // We need to mark it as a dotted pair
-    args_list->is_dotted = true;
-  }
 
   SCM_Procedure *transformer = make_proc(name, args_list, l->next->next, env);
 
-  SCM_Macro *macro = (SCM_Macro *)gc_alloc(GC_MACRO, sizeof(SCM_Macro));
+  SCM_Macro *macro = gc_new<SCM_Macro>(GC_MACRO);
   macro->name = name;
   macro->transformer = transformer;
   macro->env = env;
 
   SCM *macro_scm = wrap(macro);
+  pscm_note_macro_defined();
 
   // Module-aware insertion: check module first
   SCM *current_mod = scm_current_module();
   if (current_mod && is_module(current_mod) && current_mod != g_root_module) {
-    SCM_Module *module = cast<SCM_Module>(current_mod);
-    scm_c_hash_set_eq(wrap(module->obarray), wrap(name), macro_scm);
+    SCM_Module *module = as<SCM_Module>(current_mod);
+    module_bind(module, name, macro_scm);
   } else if (env->parent) {
     scm_env_insert(env, name, macro_scm);
   } else {
@@ -354,14 +399,14 @@ SCM *scm_c_macroexpand_1(SCM *expr) {
     return expr;  // Atoms don't need expansion
   }
   
-  SCM_List *l = cast<SCM_List>(expr);
+  SCM_List *l = as<SCM_List>(expr);
   if (!l || !l->data) {
     return expr;
   }
   
   // Check if first element is a symbol (potential macro name)
   if (is_sym(l->data)) {
-    SCM_Symbol *sym = cast<SCM_Symbol>(l->data);
+    SCM_Symbol *sym = as<SCM_Symbol>(l->data);
     
     // Search for macro in current environment
     // Use scm_env_search to search in lexical environment, modules, and global
@@ -369,7 +414,7 @@ SCM *scm_c_macroexpand_1(SCM *expr) {
     
     if (val && is_macro(val)) {
       // Found a macro, expand it once
-      SCM_Macro *macro = cast<SCM_Macro>(val);
+      SCM_Macro *macro = as<SCM_Macro>(val);
       SCM *expanded = expand_macro_call(&g_env, macro, l->next, expr);
       
       if (!expanded) {
@@ -400,8 +445,31 @@ SCM *scm_c_macroexpand(SCM *expr) {
   return expanded;
 }
 
+// (procedure->memoizing-macro code) -- Guile's macro constructor, libguile/macros.c:103.
+//
+// Returns a macro object whose transformer is called as (code expression environment) and
+// whose return value replaces the call. That is a different calling convention from
+// define-macro's, which binds the call's arguments to the transformer's parameters.
+//
+// psyntax installs its expanders through this form (install-global-transformer -> global-extend
+// -> a macro value), so before this existed pscm could not host Guile's macro system except
+// through syncase's eval wrapper.
+SCM *scm_c_procedure_to_memoizing_macro(SCM *code) {
+  if (!is_proc(code)) {
+    eval_error("procedure->memoizing-macro: expected a procedure");
+    return nullptr;
+  }
+  SCM_Macro *macro = gc_new<SCM_Macro>(GC_MACRO);
+  macro->name = nullptr;
+  macro->transformer = as<SCM_Procedure>(code);
+  macro->env = &g_env;
+  macro->type = 2;
+  return wrap(macro);
+}
+
 void init_macro() {
   scm_define_function("macroexpand-1", 1, 0, 0, scm_c_macroexpand_1);
   scm_define_function("macroexpand", 1, 0, 0, scm_c_macroexpand);
+  scm_define_function("procedure->memoizing-macro", 1, 0, 0, scm_c_procedure_to_memoizing_macro);
 }
 

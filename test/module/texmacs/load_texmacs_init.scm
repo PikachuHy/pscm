@@ -2,8 +2,22 @@
 ;; This harness loads init-texmacs.scm and reports success or the first error.
 
 ;; Set up load path to find TeXmacs progs
-(set! %load-path (cons "/Users/pikachu/pr/texmacs/TeXmacs/progs" %load-path))
-(set! %load-path (cons "/Users/pikachu/pr/texmacs/TeXmacs/fonts" %load-path))
+;; --- TeXmacs source location -------------------------------------------
+;; The TeXmacs source tree is not vendored with pscm. Point TEXMACS_PATH at
+;; it (the directory containing progs/ and fonts/) to run these checks.
+;; Without it we SKIP rather than report a vacuous pass: these harnesses
+;; previously caught every load error and printed a success banner anyway,
+;; so e.g. load_all printed "ALL-LOADED" while all 703 files failed.
+(set! tm-root (getenv "TEXMACS_PATH"))
+(if (not tm-root)
+    (begin
+      (display "SKIP: TEXMACS_PATH is not set\n")
+      (exit 0)))
+(set! tm-progs (string-append tm-root "/progs"))
+(set! tm-fonts (string-append tm-root "/fonts"))
+(set! tm-pscm-tests (getenv "PSCM_TEXMACS_TEST_DIR"))
+(set! %load-path (cons tm-progs %load-path))
+(set! %load-path (cons tm-fonts %load-path))
 
 ;; Save & clear current module so define stubs go into g_env, not a module obarray.
 ;; The stubs must be in g_env to take priority over module-private values during
@@ -32,7 +46,7 @@
 (define (debug-enable . args) (noop))
 (define (url-concretize path)
   ;; Stub: returns the path with $TEXMACS_PATH expanded
-  "/Users/pikachu/pr/texmacs/TeXmacs/progs/kernel/boot/boot.scm")
+  (string-append tm-progs "/kernel/boot/boot.scm"))
 (define (gui-version) "qt5")
 (define (module-export! . args) (noop))
 (define (with-fluids fluids thunk) (thunk))
@@ -241,7 +255,7 @@
 ;; Try loading the init file
 (catch #t
   (lambda ()
-    (load "/Users/pikachu/pr/texmacs/TeXmacs/progs/init-texmacs.scm")
+    (load (string-append tm-progs "/init-texmacs.scm"))
     ;; Use saved originals because boot.scm redefines display/write
     (pscm-display "INIT-LOADED") (pscm-newline))
   (lambda (key . args)

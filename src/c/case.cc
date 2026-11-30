@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 
 // Forward declaration
@@ -35,7 +36,7 @@ SCM *eval_case(SCM_Environment *env, SCM_List *l) {
   
   // Process each clause
   for (SCM_List *clause_it = l->next->next; clause_it; clause_it = clause_it->next) {
-    auto clause = cast<SCM_List>(clause_it->data);
+    auto clause = as<SCM_List>(clause_it->data);
     
     if (debug_enabled) {
       SCM_DEBUG_EVAL("eval case clause ");
@@ -51,7 +52,7 @@ SCM *eval_case(SCM_Environment *env, SCM_List *l) {
     
     // Regular clause: (datum1 datum2 ...)
     // Check if key matches any datum in this clause
-    auto datums = cast<SCM_List>(clause->data);
+    auto datums = as<SCM_List>(clause->data);
     
     if (value_in_datums(key, datums)) {
       // Key matches this clause, execute the expressions

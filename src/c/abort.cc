@@ -35,7 +35,7 @@ void print_stacktrace(int signal) {
   void *callstack[128];
   int frames = backtrace(callstack, 128);
 
-  std::cerr << "\nStack trace:\n";
+  std::cerr << "\nStack trace (signal " << signal << ")\n";
   std::string s;
   for (int i = 3; i < frames - 1; i++) {
     char addr[32] = { 0 };

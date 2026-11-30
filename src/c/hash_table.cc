@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include "eval.h"
 
 
@@ -17,7 +18,7 @@ static unsigned long scm_hash_code_eq(SCM *key) {
   // This allows hash-set! and hashq-get-handle to work on the same table
   // In Guile, symbols are interned so eq? and equal? hash to the same value
   if (is_sym(key)) {
-    auto sym = cast<SCM_Symbol>(key);
+    auto sym = as<SCM_Symbol>(key);
     return hash_string_content(sym->data, sym->len);
   }
   // For eq?, use pointer address as hash
@@ -45,16 +46,16 @@ static unsigned long hash_list_content(SCM *list) {
   if (!list || !is_pair(list)) {
     return 0;
   }
-  auto l = cast<SCM_List>(list);
+  auto l = as<SCM_List>(list);
   unsigned long hash = 0;
   while (l) {
     // Hash the car
     unsigned long car_hash = 0;
     if (is_sym(l->data)) {
-      auto sym = cast<SCM_Symbol>(l->data);
+      auto sym = as<SCM_Symbol>(l->data);
       car_hash = hash_string_content(sym->data, sym->len);
     } else if (is_str(l->data)) {
-      auto str = cast<SCM_String>(l->data);
+      auto str = as<SCM_String>(l->data);
       car_hash = hash_string_content(str->data, str->len);
     } else if (is_num(l->data)) {
       car_hash = (unsigned long)(int64_t)l->data->value;
@@ -74,12 +75,12 @@ static unsigned long scm_hash_code_equal(SCM *key) {
   // For symbols, use content-based hash (not pointer-based) for equal?
   // This ensures that different symbol objects with the same name hash to the same value
   if (is_sym(key)) {
-    auto sym = cast<SCM_Symbol>(key);
+    auto sym = as<SCM_Symbol>(key);
     return hash_string_content(sym->data, sym->len);
   }
   // For strings, use content-based hash
   if (is_str(key)) {
-    auto str = cast<SCM_String>(key);
+    auto str = as<SCM_String>(key);
     return hash_string_content(str->data, str->len);
   }
   // For numbers, use value-based hash
@@ -100,8 +101,8 @@ static bool scm_cmp_eq(SCM *lhs, SCM *rhs) {
   // This allows hash-set! and hashq-get-handle to work on the same table
   // In Guile, symbols are interned so eq? and equal? return the same value
   if (is_sym(lhs) && is_sym(rhs)) {
-    auto sym1 = cast<SCM_Symbol>(lhs);
-    auto sym2 = cast<SCM_Symbol>(rhs);
+    auto sym1 = as<SCM_Symbol>(lhs);
+    auto sym2 = as<SCM_Symbol>(rhs);
     if (sym1->len != sym2->len) {
       return false;
     }
@@ -139,7 +140,7 @@ static SCM_HashTable *validate_and_get_bucket_idx(SCM *table, SCM *key,
     eval_error("%s: first argument must be a hash-table", func_name);
     return nullptr;
   }
-  auto hash_table = cast<SCM_HashTable>(table);
+  auto hash_table = as<SCM_HashTable>(table);
   unsigned long hash = hash_func(key);
   *idx_out = hash % hash_table->capacity;
   return hash_table;
@@ -161,10 +162,10 @@ static SCM_List *find_entry_in_bucket(SCM *bucket, SCM *key, bool (*cmp_func)(SC
   if (!bucket || is_nil(bucket)) {
     return nullptr;
   }
-  auto l = cast<SCM_List>(bucket);
+  auto l = as<SCM_List>(bucket);
   while (l) {
     if (is_pair(l->data)) {
-      auto entry = cast<SCM_List>(l->data);
+      auto entry = as<SCM_List>(l->data);
       if (entry->data && cmp_func(key, entry->data)) {
         return entry;
       }
@@ -195,7 +196,7 @@ static SCM *insert_entry_to_bucket(SCM_HashTable *hash_table, size_t idx,
   
   auto entry_node = make_list(wrap(entry_pair));
   if (hash_table->buckets[idx] && !is_nil(hash_table->buckets[idx])) {
-    entry_node->next = cast<SCM_List>(hash_table->buckets[idx]);
+    entry_node->next = as<SCM_List>(hash_table->buckets[idx]);
   } else {
     entry_node->next = nullptr;
   }
@@ -210,11 +211,11 @@ static bool remove_entry_from_bucket(SCM **bucket_ptr, SCM *key, bool (*cmp_func
   if (!bucket_ptr || !*bucket_ptr || is_nil(*bucket_ptr)) {
     return false;
   }
-  auto l = cast<SCM_List>(*bucket_ptr);
+  auto l = as<SCM_List>(*bucket_ptr);
   SCM_List *prev = nullptr;
   while (l) {
     if (is_pair(l->data)) {
-      auto entry = cast<SCM_List>(l->data);
+      auto entry = as<SCM_List>(l->data);
       if (entry->data && cmp_func(key, entry->data)) {
         // Found the entry, remove it
         if (prev) {
@@ -250,7 +251,7 @@ SCM *scm_c_make_hash_table(SCM *size_arg) {
     }
   }
   
-  auto hash_table = (SCM_HashTable *)gc_alloc(GC_HASH, sizeof(SCM_HashTable));
+  auto hash_table = gc_new<SCM_HashTable>(GC_HASH);
   hash_table->capacity = capacity;
   hash_table->size = 0;
   hash_table->buckets = (SCM **)calloc(capacity, sizeof(SCM *));
@@ -379,16 +380,16 @@ SCM *scm_c_hash_fold(SCM *proc, SCM *init, SCM *table,
     return nullptr;
   }
   
-  auto hash_table = cast<SCM_HashTable>(table);
+  auto hash_table = as<SCM_HashTable>(table);
   SCM *result = init;
   
   for (size_t i = 0; i < hash_table->capacity; i++) {
     auto bucket = hash_table->buckets[i];
     if (bucket && !is_nil(bucket)) {
-      auto l = cast<SCM_List>(bucket);
+      auto l = as<SCM_List>(bucket);
       while (l) {
         if (is_pair(l->data)) {
-          auto entry = cast<SCM_List>(l->data);
+          auto entry = as<SCM_List>(l->data);
           if (entry->data && entry->next) {
             SCM *key = entry->data;
             SCM *value = entry->next->data;
@@ -459,6 +460,35 @@ SCM *scm_c_hash_ref_equal(SCM *table, SCM *key) {
   return scm_c_hash_ref(table, key, scm_hash_code_equal, scm_cmp_equal);
 }
 
+// hash-ref accepts an optional default, as Guile 1.8.8 does:
+//   (hash-ref h k)           -> #f when absent
+//   (hash-ref h k default)   -> default when absent
+SCM *scm_c_hash_ref_default(SCM_List *args) {
+  if (!args || !args->next) {
+    eval_error("hash-ref: expected 2 or 3 arguments");
+    return nullptr;
+  }
+  SCM_List *k = args->next;
+  SCM_List *rest = k->next;
+  if (!rest) {
+    return scm_c_hash_ref_equal(args->data, k->data);
+  }
+  if (rest->next) {
+    eval_error("hash-ref: expected 2 or 3 arguments");
+    return nullptr;
+  }
+  SCM *v = scm_c_hash_ref_equal(args->data, k->data);
+  if (v && is_falsy(v)) {
+    return rest->data;
+  }
+  return v;
+}
+
+// hash-table?: true when the argument is a hash table.
+SCM *scm_c_hash_table_p(SCM *v) {
+  return (v && v->type == SCM::HASH_TABLE) ? scm_bool_true() : scm_bool_false();
+}
+
 SCM *scm_c_hash_get_handle_eq(SCM *table, SCM *key) {
   return scm_c_hash_get_handle(table, key, scm_hash_code_eq, scm_cmp_eq);
 }
@@ -483,6 +513,60 @@ SCM *scm_c_hash_create_handle_equal(SCM *table, SCM *key, SCM *value) {
   return scm_c_hash_create_handle(table, key, value, scm_hash_code_equal, scm_cmp_equal);
 }
 
+// hash-clear!: remove every entry, keeping the table usable.
+SCM *scm_c_hash_clear(SCM *table) {
+  if (!table || !is_hash_table(table)) {
+    eval_error("hash-clear!: expected hash table");
+    return nullptr;
+  }
+  SCM_HashTable *ht = as<SCM_HashTable>(table);
+  for (size_t i = 0; i < ht->capacity; i++) {
+    ht->buckets[i] = scm_nil();
+  }
+  ht->size = 0;
+  return scm_none();
+}
+
+// hash-for-each: (hash-for-each proc table), called as (proc key value).
+//
+// Each bucket is a chain of nodes whose data is a (key . value) pair, which is
+// the same layout hash-get-handle exposes.
+SCM *scm_c_hash_for_each(SCM *proc, SCM *table) {
+  if (!is_hash_table(table)) {
+    eval_error("hash-for-each: expected hash table");
+    return nullptr;
+  }
+  if (!is_proc(proc) && !is_func(proc)) {
+    eval_error("hash-for-each: expected procedure");
+    return nullptr;
+  }
+  SCM_HashTable *ht = as<SCM_HashTable>(table);
+  for (size_t i = 0; i < ht->capacity; i++) {
+    SCM *bucket = ht->buckets[i];
+    if (!bucket || is_nil(bucket) || !is_pair(bucket)) {
+      continue;
+    }
+    for (SCM_List *node = as<SCM_List>(bucket); node; node = node->next) {
+      if (!node->data || !is_pair(node->data)) {
+        continue;
+      }
+      SCM_List *entry = as<SCM_List>(node->data);
+      SCM *val = entry->next ? entry->next->data : scm_nil();
+      // Keys and values are already values; scm_call_2 would evaluate them
+      // again and treat a symbol key as a variable reference.
+      if (is_proc(proc)) {
+        SCM_Procedure *pr = as<SCM_Procedure>(proc);
+        SCM_List *argv = make_list(entry->data);
+        argv->next = make_list(val);
+        apply_procedure_with_values(pr->env ? pr->env : &g_env, pr, argv);
+      } else {
+        scm_call_2(proc, entry->data, val);
+      }
+    }
+  }
+  return scm_none();
+}
+
 SCM *scm_c_hash_remove_eq(SCM *table, SCM *key) {
   return scm_c_hash_remove(table, key, scm_hash_code_eq, scm_cmp_eq);
 }
@@ -505,10 +589,13 @@ void init_hash_table() {
   scm_define_function("hash-set!", 3, 0, 0, scm_c_hash_set_equal);
   scm_define_function("hashq-set!", 3, 0, 0, scm_c_hash_set_eq);
   scm_define_function("hashv-set!", 3, 0, 0, scm_c_hash_set_eqv);
-  scm_define_function("hash-ref", 2, 0, 0, scm_c_hash_ref_equal);
+  scm_define_vararg_function("hash-ref", scm_c_hash_ref_default);
+  scm_define_function("hash-table?", 1, 0, 0, scm_c_hash_table_p);
   scm_define_function("hashq-ref", 2, 0, 0, scm_c_hash_ref_eq);
   scm_define_function("hashv-ref", 2, 0, 0, scm_c_hash_ref_eqv);
   scm_define_function("hash-get-handle", 2, 0, 0, scm_c_hash_get_handle_equal);
+  scm_define_function("hash-clear!", 1, 0, 0, scm_c_hash_clear);
+  scm_define_function("hash-for-each", 2, 0, 0, scm_c_hash_for_each);
   scm_define_function("hashq-get-handle", 2, 0, 0, scm_c_hash_get_handle_eq);
   scm_define_function("hashv-get-handle", 2, 0, 0, scm_c_hash_get_handle_eqv);
   scm_define_function("hash-create-handle!", 3, 0, 0, scm_c_hash_create_handle_equal);

@@ -4,8 +4,10 @@
 
 // Call stack frame for tracking evaluation path
 struct EvalStackFrame {
-  char *source_location;        // Source location string (owned, must be freed)
-  char *expr_str;               // String representation of expression (owned, must be freed)
+  // The expression being evaluated. Both the source-location string and the
+  // expression's textual form are derived from it only when the stack is
+  // printed, so recording a frame costs one pointer.
+  SCM *expr;
   EvalStackFrame *next;         // Next frame in stack
 };
 

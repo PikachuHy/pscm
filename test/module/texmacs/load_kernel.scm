@@ -4,8 +4,22 @@
 ;; This is the foundation for the iterative fix cycle (Tasks 6-N).
 
 ;; Set up load path to find TeXmacs progs
-(set! %load-path (cons "/Users/pikachu/pr/texmacs/TeXmacs/progs" %load-path))
-(set! %load-path (cons "/Users/pikachu/pr/texmacs/TeXmacs/fonts" %load-path))
+;; --- TeXmacs source location -------------------------------------------
+;; The TeXmacs source tree is not vendored with pscm. Point TEXMACS_PATH at
+;; it (the directory containing progs/ and fonts/) to run these checks.
+;; Without it we SKIP rather than report a vacuous pass: these harnesses
+;; previously caught every load error and printed a success banner anyway,
+;; so e.g. load_all printed "ALL-LOADED" while all 703 files failed.
+(set! tm-root (getenv "TEXMACS_PATH"))
+(if (not tm-root)
+    (begin
+      (display "SKIP: TEXMACS_PATH is not set\n")
+      (exit 0)))
+(set! tm-progs (string-append tm-root "/progs"))
+(set! tm-fonts (string-append tm-root "/fonts"))
+(set! tm-pscm-tests (getenv "PSCM_TEXMACS_TEST_DIR"))
+(set! %load-path (cons tm-progs %load-path))
+(set! %load-path (cons tm-fonts %load-path))
 
 ;; ----- stubs (from load_texmacs_init.scm) -----
 ;; TeXmacs init needs C++-side functions. Define stubs:
@@ -29,7 +43,7 @@
 (define (debug-enable . args) (noop))
 (define (url-concretize path)
   ;; Stub: returns the path with $TEXMACS_PATH expanded
-  "/Users/pikachu/pr/texmacs/TeXmacs/progs/kernel/boot/boot.scm")
+  (string-append tm-progs "/kernel/boot/boot.scm"))
 (define (gui-version) "qt5")
 (define (module-export! . args) (noop))
 (define (with-fluids fluids thunk) (thunk))
@@ -290,11 +304,14 @@
 (define pscm-newline newline)
 
 ;; ----- try-load helper -----
+(define load-ok 0)
+(define load-fail 0)
 (define (try-load path)
   (display "Loading ") (display path) (newline)
   (catch #t
-    (lambda () (load path) (display "  OK") (newline))
+    (lambda () (load path) (set! load-ok (+ load-ok 1)) (display "  OK") (newline))
     (lambda (key . args)
+      (set! load-fail (+ load-fail 1))
       (display "  ERROR: ") (display key)
       (display " ") (display args) (newline))))
 
@@ -305,7 +322,7 @@
 (pscm-display "=== Loading init-texmacs.scm (bootstrap) ===") (pscm-newline)
 (catch #t
   (lambda ()
-    (load "/Users/pikachu/pr/texmacs/TeXmacs/progs/init-texmacs.scm")
+    (load (string-append tm-progs "/init-texmacs.scm"))
     (pscm-display "INIT-LOADED") (pscm-newline))
   (lambda (key . args)
     (pscm-display "INIT-ERROR: ") (pscm-display key) (pscm-newline)
@@ -316,7 +333,7 @@
 (pscm-display "") (pscm-newline)
 (pscm-display "=== Loading remaining kernel files ===") (pscm-newline)
 
-(define kernel-base "/Users/pikachu/pr/texmacs/TeXmacs/progs/")
+(define kernel-base (string-append tm-progs "/"))
 (define kernel-files
   (list
     "kernel/library/tree.scm"
@@ -347,4 +364,6 @@
 
 ;; ----- Done -----
 (pscm-display "") (pscm-newline)
-(pscm-display "KERNEL-LOADED") (pscm-newline)
+(pscm-display "KERNEL-LOADED ok=") (pscm-display load-ok)
+(pscm-display " failed=") (pscm-display load-fail) (pscm-newline)
+(if (> load-fail 0) (exit 1))

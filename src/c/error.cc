@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "runtime.h"
 
 // External globals written by the catch-all handler for public API boundary
 extern char *g_last_error_message;
@@ -18,8 +19,19 @@ static char *expr_to_string(SCM *expr, size_t max_len = 200) {
     return nullptr;
   }
 
-  // Use a temporary file to capture print_ast output
-  FILE *tmp_file = tmpfile();
+  // Capture print_ast output in memory.
+  //
+  // This used to go through tmpfile(): every call created a real temporary
+  // file, wrote the expression into it, read it back and closed it. Because
+  // push_eval_stack() calls this once per evaluation frame, a 100-iteration
+  // loop made roughly 700 tmpfile round trips and the interpreter spent about
+  // 80% of its wall time in the kernel instead of in user code.
+  //
+  // open_memstream gives the same redirect-stdout / print / read-back shape
+  // with no filesystem involvement.
+  char *mem_buf = nullptr;
+  size_t mem_len = 0;
+  FILE *tmp_file = open_memstream(&mem_buf, &mem_len);
   if (!tmp_file) {
     return nullptr;
   }
@@ -28,30 +40,50 @@ static char *expr_to_string(SCM *expr, size_t max_len = 200) {
   stdout = tmp_file;
   print_ast(expr, false);
   stdout = original_stdout;
+  fclose(tmp_file);
 
-  fseek(tmp_file, 0, SEEK_END);
-  long file_size = ftell(tmp_file);
-  fseek(tmp_file, 0, SEEK_SET);
-
-  size_t buf_size = (file_size < (long)max_len) ? file_size + 1 : max_len + 5;
+  size_t take = (mem_len < max_len) ? mem_len : max_len;
+  size_t buf_size = (mem_len < max_len) ? mem_len + 1 : max_len + 4;
   char *buf = new char[buf_size];
   if (!buf) {
-    fclose(tmp_file);
+    free(mem_buf);
     return nullptr;
   }
-
-  size_t read_size = fread(buf, 1, max_len, tmp_file);
-  buf[read_size] = '\0';
-
-  if (file_size > (long)max_len) {
-    strcpy(buf + max_len, "...");
+  if (take) {
+    memcpy(buf, mem_buf, take);
   }
-
-  fclose(tmp_file);
+  if (mem_len > max_len) {
+    memcpy(buf + max_len, "...", 3);
+    buf[max_len + 3] = '\0';
+  } else {
+    buf[take] = '\0';
+  }
+  free(mem_buf);
   return buf;
 }
 
 // Push a frame onto the evaluation stack
+// Frames are pooled rather than allocated per evaluation.
+//
+// push_eval_stack() runs once per eval and the depth is capped at
+// MAX_STACK_DEPTH, so a fixed pool is sufficient and removes a malloc/free
+// pair from the hottest path in the interpreter. Disabling the tracking
+// entirely -- an upper bound on what pooling can win -- was worth 33% of
+// fib(25) run time.
+static EvalStackFrame g_frame_pool[MAX_STACK_DEPTH];
+static EvalStackFrame *g_frame_free = nullptr;
+static bool g_frame_pool_ready = false;
+
+static void init_frame_pool() {
+  g_frame_free = nullptr;
+  for (int i = 0; i < MAX_STACK_DEPTH; i++) {
+    g_frame_pool[i].expr = nullptr;
+    g_frame_pool[i].next = g_frame_free;
+    g_frame_free = &g_frame_pool[i];
+  }
+  g_frame_pool_ready = true;
+}
+
 void push_eval_stack(SCM *expr) {
   if (g_stack_depth >= MAX_STACK_DEPTH) {
     return;
@@ -61,31 +93,32 @@ void push_eval_stack(SCM *expr) {
     return;
   }
 
-  // Only track expressions with source location to avoid saving pointers
-  // to temporary stack-allocated expressions (which become invalid after return)
-  const char *loc = get_source_location_str(expr);
-  if (!loc) {
+  // Only track expressions that carry a source location, so a frame never
+  // points at a temporary that dies with its caller.
+  //
+  // Neither the location string nor the expression's textual form is built
+  // here: both exist only for print_eval_stack(), which runs when something
+  // has already gone wrong. Formatting them on every evaluation cost ~2.3x
+  // total run time on fib(22) for output that almost never gets read.
+  if (!expr->source_loc) {
     return;
   }
 
-  size_t loc_len = strlen(loc);
-  char *loc_copy = new char[loc_len + 1];
-  if (!loc_copy) {
-    return;
+  // Initialise once, on first use. The earlier form inferred "not yet
+  // initialised" from the pool looking empty, which is also what it looks like
+  // when every frame is checked out -- so a full pool could be re-initialised
+  // underneath live frames, corrupting the list. An explicit flag says what we
+  // mean.
+  if (!g_frame_pool_ready) {
+    init_frame_pool();
   }
-  strcpy(loc_copy, loc);
-
-  char *expr_str = expr_to_string(expr, 200);
-
-  EvalStackFrame *frame = new EvalStackFrame();
-  if (!frame) {
-    delete[] loc_copy;
-    if (expr_str) delete[] expr_str;
-    return;
+  if (!g_frame_free) {
+    return;  // pool exhausted; tracking is best-effort
   }
+  EvalStackFrame *frame = g_frame_free;
+  g_frame_free = frame->next;
 
-  frame->source_location = loc_copy;
-  frame->expr_str = expr_str;
+  frame->expr = expr;
   frame->next = g_eval_stack;
   g_eval_stack = frame;
   g_stack_depth++;
@@ -96,13 +129,10 @@ void pop_eval_stack() {
   if (g_eval_stack) {
     EvalStackFrame *old = g_eval_stack;
     g_eval_stack = g_eval_stack->next;
-    if (old->source_location) {
-      delete[] old->source_location;
-    }
-    if (old->expr_str) {
-      delete[] old->expr_str;
-    }
-    delete old;
+    // expr is borrowed; return the node to the pool.
+    old->expr = nullptr;
+    old->next = g_frame_free;
+    g_frame_free = old;
     g_stack_depth--;
   }
 }
@@ -119,13 +149,20 @@ void print_eval_stack() {
   int depth = 0;
   while (frame && depth < 20) {
     fprintf(stderr, "  #%d: ", depth);
-    if (frame->source_location) {
-      fprintf(stderr, "%s\n", frame->source_location);
+    const char *loc = frame->expr ? get_source_location_str(frame->expr) : nullptr;
+    if (loc) {
+      fprintf(stderr, "%s\n", loc);
     } else {
       fprintf(stderr, "<no source location>\n");
     }
-    if (frame->expr_str) {
-      fprintf(stderr, "      %s\n", frame->expr_str);
+    // Render the expression on demand: it was normally never materialised,
+    // because push_eval_stack() only records the pointer.
+    if (frame->expr) {
+      char *rendered = expr_to_string(frame->expr, 200);
+      if (rendered) {
+        fprintf(stderr, "      %s\n", rendered);
+        delete[] rendered;
+      }
     }
     fprintf(stderr, "\n");
     frame = frame->next;
@@ -218,17 +255,13 @@ void eval_error(const char *format, ...) {
 
   pos += snprintf(full_message + pos, sizeof(full_message) - pos, "%s", message);
 
-  SCM_String *s = (SCM_String *)gc_alloc(GC_STRING, sizeof(SCM_String));
+  SCM_String *s = gc_new<SCM_String>(GC_STRING);
   int len = (int)strlen(full_message);
   s->data = new char[len + 1];
   memcpy(s->data, full_message, len);
   s->data[len] = '\0';
   s->len = len;
-  SCM *error_message = (SCM *)gc_alloc(GC_SCM, sizeof(SCM));
-  error_message->type = SCM::STR;
-  error_message->value = s;
-  error_message->source_loc = nullptr;
-
+  SCM *error_message = wrap((SCM_String *)s);
   SCM_List *error_args = make_list(error_message);
   SCM *error_args_wrapped = wrap(error_args);
 
@@ -263,7 +296,7 @@ SCM *scm_api_catch_handler(void *data, SCM *tag, SCM *args) {
 
   // Store error tag as a C string
   if (tag && is_sym(tag)) {
-    const char *name = cast<SCM_Symbol>(tag)->data;
+    const char *name = as<SCM_Symbol>(tag)->data;
     g_last_error_key = new char[strlen(name) + 1];
     strcpy(g_last_error_key, name);
   }
@@ -274,17 +307,17 @@ SCM *scm_api_catch_handler(void *data, SCM *tag, SCM *args) {
   //   2. Guile 1.8 throw format (e.g. throw_wrong_number_of_args):
   //      (caller message proc extra)  -- second element is the string.
   if (args && is_pair(args)) {
-    SCM_List *args_list = cast<SCM_List>(args);
+    SCM_List *args_list = as<SCM_List>(args);
     // Try first element first (standard format).
     if (args_list->data && is_str(args_list->data)) {
-      SCM_String *s = cast<SCM_String>(args_list->data);
+      SCM_String *s = as<SCM_String>(args_list->data);
       g_last_error_message = new char[s->len + 1];
       memcpy(g_last_error_message, s->data, s->len);
       g_last_error_message[s->len] = '\0';
     }
     // Try second element (Guile 1.8 format: (caller message ...)).
     else if (args_list->next && args_list->next->data && is_str(args_list->next->data)) {
-      SCM_String *s = cast<SCM_String>(args_list->next->data);
+      SCM_String *s = as<SCM_String>(args_list->next->data);
       g_last_error_message = new char[s->len + 1];
       memcpy(g_last_error_message, s->data, s->len);
       g_last_error_message[s->len] = '\0';

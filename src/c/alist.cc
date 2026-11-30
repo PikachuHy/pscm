@@ -1,4 +1,5 @@
 #include "pscm.h"
+#include "runtime.h"
 #include <type_traits>
 bool _eq(SCM *lhs, SCM *rhs);
 
@@ -16,8 +17,8 @@ static bool is_eq_pointer(SCM *lhs, SCM *rhs) {
   // For symbols, compare by content (same as hash_table.cc scm_cmp_eq)
   // This allows assq to work correctly with symbols
   if (is_sym(lhs) && is_sym(rhs)) {
-    auto sym1 = cast<SCM_Symbol>(lhs);
-    auto sym2 = cast<SCM_Symbol>(rhs);
+    auto sym1 = as<SCM_Symbol>(lhs);
+    auto sym2 = as<SCM_Symbol>(rhs);
     if (sym1->len != sym2->len) {
       return false;
     }
@@ -51,10 +52,10 @@ SCM *scm_c_assq(SCM *key, SCM *alist) {
   if (is_nil(alist)) {
     return scm_bool_false();
   }
-  auto l = cast<SCM_List>(alist);
+  auto l = as<SCM_List>(alist);
   while (l) {
     if (is_pair(l->data)) {
-      auto pair = cast<SCM_List>(l->data);
+      auto pair = as<SCM_List>(l->data);
       if (pair->data && is_eq_pointer(key, pair->data)) {
         return l->data; // Return the pair
       }
@@ -69,10 +70,10 @@ SCM *scm_c_assoc(SCM *key, SCM *alist) {
   if (is_nil(alist)) {
     return scm_bool_false();
   }
-  auto l = cast<SCM_List>(alist);
+  auto l = as<SCM_List>(alist);
   while (l) {
     if (is_pair(l->data)) {
-      auto pair = cast<SCM_List>(l->data);
+      auto pair = as<SCM_List>(l->data);
       if (pair->data && _eq(key, pair->data)) {
         return l->data; // Return the pair
       }
@@ -89,12 +90,31 @@ SCM *scm_c_assoc_ref(SCM *alist, SCM *key) {
     return scm_bool_false();
   }
   // Return the cdr of the pair
-  auto pair_list = cast<SCM_List>(pair);
+  auto pair_list = as<SCM_List>(pair);
   if (pair_list->next) {
     return pair_list->next->data;
   }
   return scm_bool_false();
 }
+
+SCM *scm_c_assq(SCM *key, SCM *alist);
+SCM *scm_c_assv(SCM *key, SCM *alist);
+
+// assq-ref / assv-ref: like assoc-ref but matching with eq? / eqv?.
+static SCM *alist_ref_via(SCM *alist, SCM *key, SCM *(*finder)(SCM *, SCM *)) {
+  SCM *pair = finder(key, alist);
+  if (!pair || is_nil(pair) || (is_bool(pair) && is_false(pair))) {
+    return scm_bool_false();
+  }
+  auto pair_list = as<SCM_List>(pair);
+  if (pair_list->next) {
+    return pair_list->next->data;
+  }
+  return scm_bool_false();
+}
+
+SCM *scm_c_assq_ref(SCM *alist, SCM *key) { return alist_ref_via(alist, key, scm_c_assq); }
+SCM *scm_c_assv_ref(SCM *alist, SCM *key) { return alist_ref_via(alist, key, scm_c_assv); }
 
 // assoc-set!: (assoc-set! alist key value) -> new alist
 SCM *scm_c_assoc_set(SCM *alist, SCM *key, SCM *value) {
@@ -103,14 +123,14 @@ SCM *scm_c_assoc_set(SCM *alist, SCM *key, SCM *value) {
     return scm_c_acons(key, value, scm_nil());
   }
   
-  auto l = cast<SCM_List>(alist);
+  auto l = as<SCM_List>(alist);
   SCM_List dummy = make_list_dummy();
   SCM_List *tail = &dummy;
   bool found = false;
   
   while (l) {
     if (is_pair(l->data)) {
-      auto pair = cast<SCM_List>(l->data);
+      auto pair = as<SCM_List>(l->data);
       if (pair->data && _eq(key, pair->data)) {
         // Found matching key, replace with new pair
         SCM *new_pair = scm_cons(key, value);
@@ -157,14 +177,14 @@ SCM *scm_c_assq_set(SCM *alist, SCM *key, SCM *value) {
     return scm_c_acons(key, value, scm_nil());
   }
   
-  auto l = cast<SCM_List>(alist);
+  auto l = as<SCM_List>(alist);
   SCM_List dummy = make_list_dummy();
   SCM_List *tail = &dummy;
   bool found = false;
   
   while (l) {
     if (is_pair(l->data)) {
-      auto pair = cast<SCM_List>(l->data);
+      auto pair = as<SCM_List>(l->data);
       if (pair->data && is_eq_pointer(key, pair->data)) {
         // Found matching key, replace with new pair
         SCM *new_pair = scm_cons(key, value);
@@ -210,14 +230,14 @@ SCM *scm_c_assoc_remove(SCM *alist, SCM *key) {
     return scm_nil();
   }
   
-  auto l = cast<SCM_List>(alist);
+  auto l = as<SCM_List>(alist);
   SCM_List dummy = make_list_dummy();
   SCM_List *tail = &dummy;
   bool removed = false;
   
   while (l) {
     if (is_pair(l->data)) {
-      auto pair = cast<SCM_List>(l->data);
+      auto pair = as<SCM_List>(l->data);
       if (!removed && pair->data && _eq(key, pair->data)) {
         // Skip this pair (remove it) - only remove first match
         removed = true;
@@ -249,11 +269,11 @@ SCM *scm_c_assv(SCM *key, SCM *alist) {
   if (is_nil(alist)) {
     return scm_bool_false();
   }
-  auto l = cast<SCM_List>(alist);
+  auto l = as<SCM_List>(alist);
   auto it = l;
   while (it) {
     if (it->data && is_pair(it->data)) {
-      auto pair = cast<SCM_List>(it->data);
+      auto pair = as<SCM_List>(it->data);
       if (pair->data && _eq(key, pair->data)) {
         return it->data;
       }
@@ -269,6 +289,8 @@ void init_alist() {
   scm_define_function("acons", 3, 0, 0, scm_c_acons);
   scm_define_function("assoc", 2, 0, 0, scm_c_assoc);
   scm_define_function("assoc-ref", 2, 0, 0, scm_c_assoc_ref);
+  scm_define_function("assq-ref", 2, 0, 0, scm_c_assq_ref);
+  scm_define_function("assv-ref", 2, 0, 0, scm_c_assv_ref);
   scm_define_function("assoc-set!", 3, 0, 0, scm_c_assoc_set);
   scm_define_function("assq-set!", 3, 0, 0, scm_c_assq_set);
   scm_define_function("assoc-remove!", 2, 0, 0, scm_c_assoc_remove);
